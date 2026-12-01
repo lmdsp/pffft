@@ -91,7 +91,11 @@ runners for most changes. Which check a change needs:
   Mac, SSE/AVX/FMA on the same Mac under Rosetta (configure with
   `-DCMAKE_OSX_ARCHITECTURES=x86_64` and run with `ROSETTA_ADVERTISE_AVX=1`;
   accuracy needs no timing). Add one gcc run (an x86 or Arm Linux runner),
-  as gcc contracts `a*b+c` into FMA by default where clang and MSVC do not.
+  as gcc's code differs most from clang's (pffft builds with -std=c99, where
+  gcc does not contract `a*b+c`, but for RISC-V, where CMake sets
+  -ffp-contract=fast; clang and clang-cl fuse within one expression, MSVC
+  does not). On Windows, `accuracy.py master . --cmake B="-T ClangCL"`
+  checks clang-cl against MSVC.
   The phones run the same NEON code with the same compiler: not needed.
 - **Twiddles or anything in the setup:** the full run in both precisions;
   they affect every length.
@@ -102,6 +106,105 @@ their errors largely cancel in it. Do not compare double precision against
 another FFT library in double (PocketFFT, FFTW): their error is the size of
 pffft's and correlated with it, which rewards resembling them rather than
 being accurate.
+
+## Thresholds that depend on the CPU
+
+Some choices pay on one CPU and cost on another: from which array size a
+transform is split into blocks that fit the cache, from which size the
+passes prefetch what they write (x86), and up to which size a real
+transform ends with a radix-6 pass. They are not compile-time constants:
+`pffft_new_setup()` takes them from `pffft_default_tuning()`, which
+identifies the CPU (x86: `cpuid`; Arm: the MIDR of the fastest core; Apple:
+`sysctl`) and takes the first matching row of `src/pffft_tuning.h`
+(`pffft_tuning_t` in `pffft_types.h`; `pffft_cpu_describe()` says which row). A
+program can pass its own to `pffft_new_setup_tuned()`. Only one build option
+is left: `PFFFT_DISABLE_PREFETCH`, which leaves the prefetching code out.
+
+- **Measure thresholds in one build.** Every value of a threshold is a
+  `--tune` of the same library (`bench_fft --tune LABEL=SPEC`,
+  `compare_many.py base=HEAD x=HEAD --tune x=split=8m`), so that all values
+  run the same code side by side; never one build per value, which mixes
+  the threshold with code layout. `benchmarks/tune.py` sweeps all of them on
+  one machine and prints the table row they make.
+- **Values that were not measured:** a transform depends on the split
+  threshold only through its split depth, so `benchmarks/split_sim.py`
+  gives any split threshold from a sweep of others, exactly, without a new
+  run (`--candidate NAME=SPEC`, `--cases REF` for the lengths that change).
+- **Choosing a default:** every machine weighs the same; change a row only
+  where a value beats the current one clearly (tune.py: by more than half a
+  point of the geometric mean), and then compare it with master at the
+  docs' lengths (the powers of two and mixed ones such as 96000, 192000,
+  209952, 1500000) before deciding: a sweep's lengths (1, 3, 5, 9, 15 times
+  2^k) once hid losses of 5 to 15% at mixed-radix lengths. Say in the table's
+  comment which machines a row rests on, with the numbers.
+- **Bits:** the split and prefetch thresholds choose between ways that give
+  the same results (`accuracy.py master . --bits`); `radix6_max` changes the
+  arithmetic, so a change to it needs the full accuracy run.
+- **Code layout:** the same code at another address can move a short
+  length by 5 to 16% on some machines (EPYC 7763 with either compiler,
+  Neoverse N2, Core i7-8700B, EPYC 9V45; under 2% on the Xeons 6975P-C and
+  8573C and on Apple). Call a loss layout only with the matched-layout
+  control: `compare_many.py master . --pads spread` on that machine, next to
+  an A/A run (`master m2=master --pads spread`) for the noise. A loss is
+  real if it is `slower*` (every pad, beyond both bands), beyond the A/A
+  noise of its case, and the kernels were sampled (the run's "layout:"
+  lines); layout if the verdict is `layout`. On x86, judge with MSVC or
+  Clang: GCC's own alignment leaves most kernels where they are at every
+  pad. Code the change did not touch that loses at every pad (`layout.py
+  diff`), with the same instructions, lost by where it now lies relative to
+  other code, which the pads do not vary (on the Raspberry Pi 2, more
+  instruction-cache refills: `--events l1i_cache_refill`). See
+  docs/code-layout.md.
+
+## Benchmarking on GitHub's runners
+
+`.github/workflows/bench.yml` measures CPUs we do not own. It runs only when
+started by hand, from the default branch's copy of the workflow, with
+`--ref` picking the code (`benchmarks/README.md`, "Other CPUs"). Each label
+lands on one of several CPUs:
+
+| Label | CPUs (how often) |
+|---|---|
+| ubuntu-26.04 | Xeon 6975P-C (about 1 run in 30), Xeon Platinum 8573C, EPYC 9V45, 9V74, 7763 |
+| windows-2025 | EPYC 7763, 9V74, 9V45, Xeon Platinum 8573C, 8370C, 6973P-C (MSVC; clang-cl with `--cmake 'LABEL=-T ClangCL'`) |
+| macos-26-intel | Core i7-8700B |
+| ubuntu-26.04-arm | Neoverse N2 |
+| windows-11-arm | Cobalt 100, now and then Cobalt 200 (MSVC; clang-cl likewise) |
+
+Only the Linux runners count cycles (perf), and not every Linux VM (the EPYC
+7763 came up without a counter); the others are timed in ns, and the VMs are
+shared, so expect noise and repeat a loss before working on it. A runner can
+be noisy for a whole job (a Xeon 8573C once moved by 10% between rounds of
+one job): trust a narrow band only next to an A/A of the same job.
+
+- **clang-cl** (Visual Studio's `-T ClangCL`, clang 22 with lld-link)
+  generates faster code for pffft than MSVC, on average (README). Measure it as a label of
+  its own: `compare.py A B --cmake B="-T ClangCL"`, `compare_many.py
+  msvc=HEAD cl=HEAD --cmake 'cl=-T ClangCL'`, and `--pads` work with it.
+  clang-cl 22.1 for ARM64 crashes with `-falign-loops`.
+
+- **Use every landing once.** `benchmarks/ci_dispatch.py TABLE.json OUT`
+  dispatches the workflow until every CPU of the table has done its entry:
+  the sweep (`run.py --fftw`, for the docs), compares (`compare.py`, e.g.
+  `origin/master HEAD` and `c14802c HEAD` for 1.1.0) and "rounds" (more
+  `compare_many.py` runs). A run that lands on a CPU without an entry ends
+  in seconds; a later run of an entry does only its missing parts. Plan
+  everything a CPU must measure for the round before launching: a rare CPU
+  may not come back for hours.
+- **Deciding and measuring in one run:** if a run is to choose a default
+  and also give the PR's numbers, put the candidates as `--tune` variants
+  of one library next to `origin/master` in a round. Changing the table
+  afterwards is then a change of data, not of the measured code. A default
+  changed after the final compares otherwise needs those compares again.
+- **On the runner,** `master` is `origin/master`.
+- **Scratch branches:** push the code to measure as `scratch/<topic>`, with
+  a commit on top for anything only the measurement needs, and delete the
+  branch when the data is in. Keep the CSVs and the dispatch table
+  (`build_bench_cache/` is ignored by git: back it up).
+- **Local devices** (`--target android[:serial]`, `ios[:udid]`) run the same
+  scripts; an iPhone must be unlocked to install. A 32-bit Raspberry Pi
+  needs `--cmake="-DTARGET_C_ARCH=armv7-a -DTARGET_C_EXTRA=neon_vfpv4"` for
+  NEON (tune.py) and takes hours per sweep.
 
 ## Code Style Guidelines
 

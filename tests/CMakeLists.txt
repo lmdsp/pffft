@@ -28,59 +28,23 @@ endif()
 
 ######################################################
 
-# The split transforms (pffft_priv_impl.h) take over only for arrays of more
-# than PFFFT_SPLIT_MAX bytes, megabytes by default. This library splits every
-# array of more than 1 KiB, into blocks of at most that, so that the tests
-# above run them at every size, as deep as they go.
-set( SPLIT_TEST_SOURCES ${PFFFT_SOURCE_DIR}/src/pffft_common.c )
-if (PFFFT_USE_TYPE_FLOAT)
-  list( APPEND SPLIT_TEST_SOURCES ${PFFFT_SOURCE_DIR}/src/pffft.c )
-endif()
-if (PFFFT_USE_TYPE_DOUBLE)
-  list( APPEND SPLIT_TEST_SOURCES ${PFFFT_SOURCE_DIR}/src/pffft_double.c )
-endif()
-add_library( PFFFT_SPLIT_TEST STATIC ${SPLIT_TEST_SOURCES} )
-# PFFFT's definitions but a PFFFT_SPLIT_MAX of the build, which would win over 1024
-get_target_property( SPLIT_TEST_DEFS PFFFT COMPILE_DEFINITIONS )
-list( FILTER SPLIT_TEST_DEFS EXCLUDE REGEX "^PFFFT_SPLIT_MAX=" )
-target_compile_definitions( PFFFT_SPLIT_TEST PRIVATE ${SPLIT_TEST_DEFS} PFFFT_SPLIT_MAX=1024 )
-# PFFFT's options replace the library's own, which start with those of this
-# directory: appended, CMake would drop the later copy of a -march that PFFFT
-# has after auto's, and auto's would win here
-set_property( TARGET PFFFT_SPLIT_TEST PROPERTY COMPILE_OPTIONS "$<TARGET_PROPERTY:PFFFT,COMPILE_OPTIONS>" )
-target_include_directories( PFFFT_SPLIT_TEST PRIVATE $<TARGET_PROPERTY:PFFFT,INCLUDE_DIRECTORIES> )
-target_include_directories( PFFFT_SPLIT_TEST PUBLIC $<TARGET_PROPERTY:PFFFT,INTERFACE_INCLUDE_DIRECTORIES> )
-target_compile_definitions( PFFFT_SPLIT_TEST PUBLIC PFFFT_STATIC_DEFINE )
-target_link_libraries( PFFFT_SPLIT_TEST $<TARGET_PROPERTY:PFFFT,LINK_LIBRARIES> )
-foreach( prec float double )
-  string( TOUPPER ${prec} PREC )
-  if (PFFFT_USE_TYPE_${PREC})
-    add_executable( test_pffft_${prec}_split  test_pffft.c )
-    target_compile_definitions( test_pffft_${prec}_split PRIVATE _USE_MATH_DEFINES PFFFT_ENABLE_${PREC} )
-    target_link_libraries( test_pffft_${prec}_split  PFFFT_SPLIT_TEST ${ASANLIB} )
-  endif()
-endforeach()
-
 ######################################################
 
 # The accuracy against an exact FFT and the bitwise equivalences of this
 # build (benchmarks/accuracy.c, docs/accuracy.md), also of the split
 # transforms: a program of its own, so that it runs without the benchmarks
-foreach( variant "" _split )
-  add_executable( test_accuracy${variant} test_accuracy.c ${PFFFT_SOURCE_DIR}/benchmarks/accuracy.c )
-  target_include_directories( test_accuracy${variant} PRIVATE ${PFFFT_SOURCE_DIR}/benchmarks )
-  if (PFFFT_USE_TYPE_FLOAT)
-    target_compile_definitions( test_accuracy${variant} PRIVATE BENCH_HAVE_F32 )
-  endif()
-  if (PFFFT_USE_TYPE_DOUBLE)
-    target_compile_definitions( test_accuracy${variant} PRIVATE BENCH_HAVE_F64 )
-  endif()
-  if (EMSCRIPTEN)
-    target_link_options( test_accuracy${variant} PRIVATE "-sALLOW_MEMORY_GROWTH=1" )
-  endif()
-endforeach()
+add_executable( test_accuracy test_accuracy.c ${PFFFT_SOURCE_DIR}/benchmarks/accuracy.c )
+target_include_directories( test_accuracy PRIVATE ${PFFFT_SOURCE_DIR}/benchmarks )
+if (PFFFT_USE_TYPE_FLOAT)
+  target_compile_definitions( test_accuracy PRIVATE BENCH_HAVE_F32 )
+endif()
+if (PFFFT_USE_TYPE_DOUBLE)
+  target_compile_definitions( test_accuracy PRIVATE BENCH_HAVE_F64 )
+endif()
+if (EMSCRIPTEN)
+  target_link_options( test_accuracy PRIVATE "-sALLOW_MEMORY_GROWTH=1" )
+endif()
 target_link_libraries( test_accuracy  PFFFT ${ASANLIB} ${MATHLIB} )
-target_link_libraries( test_accuracy_split  PFFFT_SPLIT_TEST ${ASANLIB} ${MATHLIB} )
 
 ######################################################
 
@@ -147,6 +111,19 @@ if (PFFFT_USE_TYPE_FLOAT)
   if (EMSCRIPTEN)
     target_link_options(test_pffastconv PRIVATE "-sALLOW_MEMORY_GROWTH=1")
   endif()
+
+  add_executable(test_pffastconv_direct test_pffastconv_direct.c)
+  target_link_libraries(test_pffastconv_direct PFFASTCONV ${ASANLIB} ${MATHLIB})
+endif()
+
+######################################################
+
+# compiles the library's sources itself, with malloc and free replaced
+if (PFFFT_USE_TYPE_FLOAT)
+  add_executable(test_alloc_fail test_alloc_fail.c)
+  target_compile_definitions(test_alloc_fail PRIVATE _USE_MATH_DEFINES PFFFT_STATIC_DEFINE PFFASTCONV_STATIC_DEFINE)
+  target_include_directories(test_alloc_fail PRIVATE ${PFFFT_SOURCE_DIR}/src ${PFFFT_SOURCE_DIR}/include/pffft)
+  target_link_libraries(test_alloc_fail ${ASANLIB} ${MATHLIB})
 endif()
 
 ######################################################
@@ -159,6 +136,10 @@ if (PFFFT_USE_TYPE_FLOAT)
   # self-test of the SIMD macros; passes trivially when SIMD is compiled out
   add_test(NAME test_simd_float
     COMMAND test_pffft_float --test-simd
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  )
+  add_test(NAME test_alloc_fail
+    COMMAND test_alloc_fail
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
   )
 endif()
@@ -174,12 +155,22 @@ if (PFFFT_USE_TYPE_DOUBLE)
   )
 endif()
 
+# The split transforms (pffft_priv_impl.h) take over only for arrays of
+# megabytes by default. With --split, every setup splits arrays of more than
+# 1 KiB, so that the tests run them at every size, as deep as they go. The
+# prefetches (x86) start at tens of KiB, and on some CPUs never:
+# --prefetch=all runs the kernels with them at every size, --prefetch=none
+# those without, and both options together the split transforms with them.
 foreach( prec float double )
-  if (TARGET test_pffft_${prec}_split)
-    add_test(NAME test_pffft_${prec}_split
-      COMMAND test_pffft_${prec}_split
-      WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    )
+  if (TARGET test_pffft_${prec})
+    foreach( option split prefetch=all prefetch=none "split;--prefetch=all" )
+      string( REPLACE "=" "_" name "${option}" )
+      string( REPLACE ";--" "_" name "${name}" )
+      add_test(NAME test_pffft_${prec}_${name}
+        COMMAND test_pffft_${prec} --${option}
+        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+      )
+    endforeach()
   endif()
 endforeach()
 
@@ -198,12 +189,14 @@ add_test(NAME test_fft_factors
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
 )
 
-foreach( variant "" _split )
-  add_test(NAME test_accuracy${variant}
-    COMMAND test_accuracy${variant}
-    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-  )
-endforeach()
+add_test(NAME test_accuracy
+  COMMAND test_accuracy
+  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
+add_test(NAME test_accuracy_split
+  COMMAND test_accuracy --split
+  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
 
 if (PFFFT_USE_FFTPACK)
   add_test(NAME test_fftpack_float
@@ -227,6 +220,11 @@ if (PFFFT_USE_TYPE_FLOAT)
 
   add_test(NAME test_pfconv_lens_non_sym
     COMMAND test_pffastconv "--no-bench" "--quick"
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  )
+
+  add_test(NAME test_pffastconv_direct
+    COMMAND test_pffastconv_direct
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
   )
 

@@ -55,14 +55,19 @@ python3 benchmarks/run.py --target ios --fftw -o ios.csv
 python3 benchmarks/run.py -- --sizes 1024,4096 --prec f32 --trials 3   # after --: bench_fft options
 python3 benchmarks/compare.py master .                   # the working tree against master
 python3 benchmarks/compare.py c14802c master --target android -o cmp.csv
+python3 benchmarks/compare.py master master --cmake B="-T ClangCL"  # Windows: clang-cl vs MSVC
 python3 benchmarks/compare_many.py master a=HEAD~2 b=HEAD~1 c=HEAD --sizes 32,64,1024 -o many.csv
+python3 benchmarks/compare_many.py base=HEAD s8m=HEAD --tune s8m=split=8m --sizes 1048576  # a tuning
+python3 benchmarks/tune.py                               # the best thresholds for this CPU
 uv run --with matplotlib python3 benchmarks/plot.py local.csv -o local.png
 uv run --with matplotlib python3 benchmarks/plot.py local.csv --engines pffft -o pffft.png
 uv run --with matplotlib python3 benchmarks/plot.py local.csv android.csv -o devices.png
 uv run --with matplotlib python3 benchmarks/plot.py mac-cmp.csv ios-cmp.csv --names 1.1.0,1.3.1 -o cmp.png
 ```
 
-- **run.py** prints the tables and saves the CSV with `-o`. bench_fft options
+- **run.py** prints the tables and saves the CSV with `-o`. `--cmake=ARGS`
+  builds bench_fft (pffft and every other engine) and, on Windows, FFTW with
+  more CMake arguments: `--cmake="-T ClangCL"` for clang-cl. bench_fft options
   after `--` take the form `--opt value`. run.py and compare.py build for
   this computer's CPU: `TARGET_C_ARCH=native` (-march=native; with MSVC
   /arch:AVX512 or AVX2 where the CPU has them), for pffft, the other engines
@@ -73,16 +78,52 @@ uv run --with matplotlib python3 benchmarks/plot.py mac-cmp.csv ios-cmp.csv --na
   into one bench_fft and prints the cost of A and B per case, and "B vs A":
   B's speed-up over A (A's cost over B's), the median over 3 launches of 2
   trials each (`--launches`, `--trials`), with its range. Positive means B is
-  faster.
+  faster. "B-A" is the difference per transform (of the medians, in cycles
+  or ns): constant over n, it is a cost per call; growing with n, a cost per
+  point. Where instructions are counted (Linux), "instr B-A" gives their
+  difference too: a cycle difference without one is layout or a stall.
+  Under the tables, the losses: every case where B is 2% or more slower
+  (`--loss`), with its range, as the Losses section of a PR lists them.
+  `--cmake A="ARGS"` (B, or `*` for both) builds a side with more CMake
+  arguments: two compilers, e.g. `--cmake B="-T ClangCL"` for clang-cl
+  against MSVC; `accuracy.py` takes the same option.
   `--fftw` adds FFTW as a reference. `compare.py X X` shows the noise floor.
-  `-o` saves the measurements of all launches as one CSV, for plot.py.
+  `-o` saves the measurements of all launches as one CSV, for plot.py;
+  `--report FILE` prints the tables of such a CSV again.
   Each revision builds with its own defaults, so v1.0.0 and v1.1.0 get no
   NEON on arm64.
 - **compare_many.py** does the same for any number of revisions, each an
   engine `pffft@LABEL` (`LABEL=REV`, or the revision itself), and prints
   each one's speed-up over the first: one commit per engine separates the
   effects of the commits of a branch in one run. A revision given twice is
-  loaded twice, which shows the noise floor inside the run.
+  loaded twice, which shows the noise floor inside the run. `--tune
+  LABEL=SPEC` makes the setups of `pffft@LABEL` with a changed tuning (as
+  `bench_fft --tune`, see `--help`): e.g. `split=8m`, `prefetch=never`. A
+  label with a `--tune` loads its commit's library itself, so that tunings
+  of one commit run the same code. `--cmake LABEL="ARGS"` builds a label's
+  library with more CMake arguments (`*` for every label), e.g. a generic
+  x86 build or `-DPFFFT_DISABLE_PREFETCH=ON`.
+  `--pads LIST` compares revisions at matched code layouts (see "Code
+  layout" below).
+- **layout.py** shows where the code of a library lies: its functions'
+  addresses, `loops LIB`: where the loops start (modulo 64 and 32), and
+  `diff A B`: which functions two libraries have different code in, with
+  the addresses taken out.
+- **tune.py** sweeps each threshold of pffft's tuning (split and prefetch,
+  for real and complex transforms each, the prefetch on x86 only; radix-6)
+  over its range in one build, every value a `--tune` of the
+  same library, and prints per kind and precision the speed of each value
+  against the CPU's default, the best one, and the row for
+  `src/pffft_tuning.h` (README: "Thresholds chosen for the CPU").
+  `--quick` for a first look; run it twice for a row.
+- **split_sim.py** gives split thresholds that were not measured from a
+  sweep of those that were: a transform depends on the threshold only
+  through its split depth, so a threshold's time per case is that of the
+  measured thresholds with the same depth in the same run. `split_depth`
+  (a program built from the library's own sources, split_depth.c) gives the
+  depths. E.g. `split_sim.py sweep.csv --candidate incl=split=1048575 --cases
+  s1m`: would splitting from 1 MiB on, 1 MiB arrays included, beat the
+  measured 1 MiB, and where.
 - **plot.py** draws speed against n, higher is faster: GFLOPS, counting
   5·n·log2(n) flops per complex transform and 2.5·n·log2(n) per real one
   (benchFFT's convention), so that lengths compare fairly. Where cycles were
@@ -182,6 +223,21 @@ What it cannot do:
   run it with at least one other engine (`--engines vdsp` alone counts its
   cycles at its own clock; the `clock` column is then empty).
 
+## Code layout
+
+The same instructions run at different speeds at different addresses, and a
+change moves all the code after it. For short transforms that alone moves the
+speed by up to 16% on an EPYC 7763 and 6% on a Neoverse N2, under 2% on recent
+Intel and Apple cores. `compare_many.py --pads LIST` (e.g. `--pads spread`)
+tells it from what a change does: it builds every revision with its code moved
+by each pad (`layout_pad.cmake`, for any revision) and compares the revisions
+pad by pad, with a verdict per case (`slower*`: at every layout, beyond the
+spread that layout causes; `layout`: the sign depends on the layout).
+`layout.py` shows where a library's functions and loops lie and which
+functions two builds differ in, and `bench_fft --events` counts hardware
+events (Linux). [docs/code-layout.md](../docs/code-layout.md) explains why,
+how, and what was found.
+
 ## Engines
 
 | Engine | Library | Precisions | Lengths | Notes |
@@ -265,12 +321,19 @@ come up once in 30 runs. `benchmarks/ci_dispatch.py` runs the workflow
 until each CPU of a table has done its part: every run gets the table as
 the input `by_cpu`, does the part of the CPU it lands on, and ends after a
 few seconds on any other CPU. Give a CPU everything it should measure in
-one entry (sweep, compares, compare_many); the script's docstring shows the
-table:
+one entry (sweep, compares, compare_many, and as many more compare_many.py
+runs as it needs, "rounds"); a later run of an entry does only the parts
+still missing. The script's docstring shows the table:
 
 ```sh
 python3 benchmarks/ci_dispatch.py table.json ci-out --ref my-branch
 ```
+
+When a run is to decide a default and also measure it, give the candidates
+as `--tune` variants of one library in a compare_many.py round, next to
+master: whichever wins, its numbers against master come from that run, and
+changing the default afterwards is a change of data, not of the code that
+was measured.
 
 ## CSV
 

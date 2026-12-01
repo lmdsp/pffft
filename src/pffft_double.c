@@ -92,7 +92,10 @@
 #  define ALWAYS_INLINE(return_type) __forceinline return_type
 #  define NEVER_INLINE(return_type) __declspec(noinline) return_type
 #  define RESTRICT __restrict
-#  define VLA_ARRAY_ON_STACK(type__, varname__, size__) type__ *varname__ = (type__*)_alloca(size__ * sizeof(type__))
+/* _alloca aligns to 16 bytes only: AVX vectors (32 bytes) need more, and clang-cl
+   loads them with instructions that fault where they are not aligned */
+#  define VLA_ARRAY_ON_STACK(type__, varname__, size__) type__ *varname__ = \
+     (type__*)(((uintptr_t)_alloca((size__) * sizeof(type__) + 64) + 63) & ~(uintptr_t)63)
 #endif
 
 
@@ -112,6 +115,8 @@
 #define SETUP_STRUCT               PFFFTD_Setup
 #define FUNC_NEW_SETUP             pffftd_new_setup
 #define FUNC_DESTROY               pffftd_destroy_setup
+#define FUNC_NEW_SETUP_TUNED       pffftd_new_setup_tuned
+#define FUNC_DEFAULT_TUNING        pffftd_default_tuning
 #define FUNC_TRANSFORM_UNORDRD     pffftd_transform
 #define FUNC_TRANSFORM_ORDERED     pffftd_transform_ordered
 #define FUNC_ZREORDER              pffftd_zreorder

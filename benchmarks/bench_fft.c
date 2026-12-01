@@ -47,7 +47,7 @@ const char *pffftd_simd_arch(void);
 #endif
 
 #define MAX_SIZES 512
-#define MAX_LIBS 8
+#define MAX_LIBS 16
 #define MAX_PAIRS (1 << 24)
 #define MIN_ROUNDS 10     /* --case-seconds never ends a trial before this */
 /* nor before every engine has this many clean batches, unless the trial has
@@ -74,12 +74,20 @@ typedef struct options {
   const char *sizes;   /* NULL: the default sweep */
   const char *engines; /* NULL: all built-in engines, or all --lib engines */
   const char *csv;
+  const char *events; /* --events, NULL: none */
   int show; /* SHOW_*, or -1: cycles if counted, else ns */
   struct {
     char label[41]; /* "pffft@" and the label fit a bench_engine name */
     const char *path;
   } lib[MAX_LIBS];
   int nlibs;
+  /* --tune: label "pffft" is the built-in pffft */
+  struct {
+    char label[41];
+    const char *spec;
+    bench_tune tune;
+  } tune[MAX_LIBS + 1];
+  int ntunes;
   int prec[NPREC], xform[2];
   int min_n, max_n, trials, rounds, pin, quiet, list;
   int accuracy, seeds, bits_only; /* --accuracy, --seeds, --bits-only */
@@ -108,6 +116,7 @@ typedef struct slot {
   double *ratios; /* the same relative to the batches around them */
   int nratios;
   double best_cycles, best_instructions; /* of the cheapest clean batch */
+  double best_events[BENCH_MAX_EVENTS];   /* the --events of the same batch */
   double clock;   /* the median of ratios[], 0 if unknown */
 } slot;
 
@@ -116,6 +125,7 @@ typedef struct result {
   const bench_engine *e;
   int prec, cplx, n, trial, pairs, batches, clean;
   double ns, ns_median, cycles, cycles_median, instructions;
+  double events[BENCH_MAX_EVENTS]; /* --events per transform, of the cheapest clean batch */
   double ghz;   /* the engine's clock, cycles per nanosecond */
   double clock; /* its clock relative to the other engines' (1: the same) */
 } result;
@@ -127,7 +137,7 @@ static int g_counted; /* is there a cycle counter? */
 static int g_failed;  /* a self-check or a zero check failed */
 static uint64_t g_rng;
 static struct {
-  uint64_t ns, cycles, instructions;
+  uint64_t ns, cycles, instructions, events[BENCH_MAX_EVENTS];
   int known;
 } g_overhead; /* cost of an empty bench_snap_begin/end pair: the smallest seen */
 
@@ -230,6 +240,13 @@ static int next_item(const char **list, char *item, size_t size) {
   return 1;
 }
 
+/* the --tune of a label, or NULL */
+static const bench_tune *tune_of(const options *o, const char *label) {
+  for (int i = 0; i < o->ntunes; i++)
+    if (!strcmp(o->tune[i].label, label)) return &o->tune[i].tune;
+  return NULL;
+}
+
 static void select_engine(registry *r, const bench_engine *e) {
   for (int i = 0; i < r->nsel; i++) {
     if (r->sel[i] == e) return;
@@ -244,12 +261,15 @@ static void load_engines(const options *o) {
     registry *r = &g_reg[p];
     if (!o->prec[p]) continue;
     r->nall = r->nbuiltin = builtin_engines(p, r->all, BENCH_MAX_ENGINES);
+    for (int i = 0; i < r->nbuiltin; i++)
+      if (!strncmp(r->all[i].name, "pffft", 5)) r->all[i].tune = tune_of(o, "pffft");
     for (int i = 0; i < o->nlibs; i++) {
       int added;
       err[0] = 0;
       added = lib_engines(p, o->lib[i].label, o->lib[i].path, r->all + r->nall, BENCH_MAX_ENGINES - r->nall, err,
                           sizeof err);
       if (added < 0) die("--lib %s=%s: %s", o->lib[i].label, o->lib[i].path, err);
+      for (int k = 0; k < added; k++) r->all[r->nall + k].tune = tune_of(o, o->lib[i].label);
       r->nall += added;
       loaded[i] += added;
     }
@@ -304,6 +324,9 @@ static void sample_overhead(void) {
   if (!g_overhead.known || b.cycles - a.cycles < g_overhead.cycles) g_overhead.cycles = b.cycles - a.cycles;
   if (!g_overhead.known || b.instructions - a.instructions < g_overhead.instructions)
     g_overhead.instructions = b.instructions - a.instructions;
+  for (int i = 0; i < bench_event_count(); i++) {
+    if (!g_overhead.known || b.events[i] - a.events[i] < g_overhead.events[i]) g_overhead.events[i] = b.events[i] - a.events[i];
+  }
   g_overhead.known = 1;
 }
 
@@ -385,6 +408,7 @@ static double record(slot *s, const bench_snap *a, const bench_snap *b) {
     if (s->clean == 0 || cycles < s->best_cycles) {
       s->best_cycles = cycles;
       s->best_instructions = (double)(b->instructions - a->instructions);
+      for (int i = 0; i < bench_event_count(); i++) s->best_events[i] = (double)(b->events[i] - a->events[i]);
     }
     s->ghz[s->clean] = cycles / (double)(b->ns - a->ns);
     s->cycles[s->clean] = cycles;
@@ -447,6 +471,7 @@ static void add_result(slot *s, int prec, int cplx, int n, int trial) {
   r->ns_median = net(median(s->ns, s->batches), g_overhead.ns) * per_transform;
   r->ns = net(s->ns[0], g_overhead.ns) * per_transform;
   r->cycles = r->cycles_median = r->instructions = r->ghz = r->clock = -1;
+  for (int i = 0; i < BENCH_MAX_EVENTS; i++) r->events[i] = -1;
   if (s->clean > 0) {
     double charge = 1;
     r->ghz = median(s->ghz, s->clean);
@@ -458,6 +483,11 @@ static void add_result(slot *s, int prec, int cplx, int n, int trial) {
     r->cycles = net(s->best_cycles, g_overhead.cycles) * per_transform * charge;
     if (s->best_instructions > 0) /* 0: the system counts cycles only */
       r->instructions = net(s->best_instructions, g_overhead.instructions) * per_transform;
+    /* an event may well not happen at all: 0 is a count, not "not counted" */
+    for (int i = 0; i < bench_event_count(); i++) {
+      double v = s->best_events[i] - (double)g_overhead.events[i];
+      if (bench_event_counted(i)) r->events[i] = (v > 0 ? v : 0) * per_transform;
+    }
   }
 }
 
@@ -592,6 +622,28 @@ static double mflops(const result *r) {
   return (r->cplx ? 5.0 : 2.5) * r->n * (log((double)r->n) / log(2.0)) / r->ns * 1000.0;
 }
 
+/* "tuning LABEL: ..." per pffft, the default tuning of the library in the
+ * first precision that has one (the same in both today), and "tune LABEL:
+ * SPEC" per --tune */
+static void write_tunings(FILE *f, const char *prefix, const options *o) {
+  char buf[200], err[256];
+  bench_tuning t;
+  /* the CPU as pffft sees it, once: every pffft from this source tree finds
+     the same, older revisions nothing */
+  if (bench_cpu_describe(NULL, buf, sizeof buf)) fprintf(f, "%spffft_cpu: %s\n", prefix, buf);
+  for (int i = -1; i < o->nlibs; i++) {
+    void *lib = NULL;
+    if (i >= 0 && !(lib = bench_dl_open(o->lib[i].path, err, sizeof err))) continue;
+    for (int p = 0; p < NPREC; p++) {
+      if (!o->prec[p] || !bench_default_tuning(lib, p == F64, &t)) continue;
+      bench_tuning_format(&t, buf, sizeof buf);
+      fprintf(f, "%stuning %s: %s\n", prefix, i < 0 ? "pffft" : o->lib[i].label, buf);
+      break;
+    }
+  }
+  for (int i = 0; i < o->ntunes; i++) fprintf(f, "%stune %s: %s\n", prefix, o->tune[i].label, o->tune[i].spec);
+}
+
 static void write_header(FILE *f, const char *prefix, const options *o, const char *date) {
   fprintf(f, "%sdate: %s\n", prefix, date);
   bench_platform_describe(f, prefix);
@@ -602,12 +654,20 @@ static void write_header(FILE *f, const char *prefix, const options *o, const ch
   fprintf(f, "%srounds: %d\n", prefix, o->rounds);
   fprintf(f, "%sbatch_us: %g\n", prefix, o->batch_us);
   fprintf(f, "%sseed: %lu\n", prefix, o->seed);
+  if (o->events) fprintf(f, "%sevents: %s\n", prefix, o->events);
+  write_tunings(f, prefix, o);
 }
 
 static void write_csv(FILE *f, const options *o, const char *date) {
   fprintf(f, "# pffft-bench 1\n");
   write_header(f, "# ", o, date);
-  fprintf(f, "engine,prec,xform,n,trial,pairs,batches,clean,ns,ns_median,cycles,cycles_median,instructions,mflops,ghz,clock\n");
+  fprintf(f, "engine,prec,xform,n,trial,pairs,batches,clean,ns,ns_median,cycles,cycles_median,instructions,mflops,ghz,clock");
+  for (int i = 0; i < bench_event_count(); i++) {
+    /* a column name without the commas of PMU/FIELDS/ */
+    fprintf(f, ",ev:");
+    for (const char *c = bench_event_name(i); *c; c++) fputc(*c == ',' ? ';' : *c, f);
+  }
+  fprintf(f, "\n");
   for (int i = 0; i < g_nresults; i++) {
     const result *r = &g_results[i];
     fprintf(f, "%s,%s,%s,%d,%d,%d,%d,%d,%.3f,%.3f,", r->e->name, prec_name[r->prec], xform_name[r->cplx], r->n,
@@ -619,8 +679,12 @@ static void write_csv(FILE *f, const options *o, const char *date) {
     fprintf(f, "%.1f,", mflops(r));
     if (r->ghz > 0) fprintf(f, "%.4f,", r->ghz);
     else fprintf(f, ",");
-    if (r->clock > 0) fprintf(f, "%.4f\n", r->clock);
-    else fprintf(f, "\n");
+    if (r->clock > 0) fprintf(f, "%.4f", r->clock);
+    for (int k = 0; k < bench_event_count(); k++) {
+      if (r->events[k] >= 0) fprintf(f, ",%.3f", r->events[k]);
+      else fprintf(f, ",");
+    }
+    fprintf(f, "\n");
   }
 }
 
@@ -684,7 +748,16 @@ static void usage(FILE *f) {
           "  --engines LIST      engine names (default: all built-in engines but pffft-ip\n"
           "                      and pffft-un; if --lib is given, only the --lib engines)\n"
           "  --lib LABEL=PATH    add the engine pffft@LABEL from a pffft shared library\n"
-          "                      (repeatable)\n"
+          "                      (repeatable; the same PATH may be given under several\n"
+          "                      labels, e.g. with a --tune each)\n"
+          "  --tune LABEL=SPEC   setups of pffft@LABEL (LABEL pffft: the built-in pffft\n"
+          "                      engines) from the library's default tuning changed by\n"
+          "                      SPEC: KEY=VALUE,... with KEY split, split_real,\n"
+          "                      split_complex, prefetch, prefetch_real,\n"
+          "                      prefetch_complex or radix6 (split and prefetch: both\n"
+          "                      kinds) and VALUE bytes, with a suffix k or m, or\n"
+          "                      never (pffft_tuning_t in pffft_types.h); a library without\n"
+          "                      the tuning ignores it\n"
           "  --trials T          default 1\n"
           "  --rounds R          default 100\n"
           "  --batch-us U        default 300\n"
@@ -695,6 +768,13 @@ static void usage(FILE *f) {
           "                      counted, else ns)\n"
           "  --seed S            default: from the clock\n"
           "  --cpu N | --no-pin  core selection where pinning exists (Linux, Android)\n"
+          "  --events LIST       Linux: also count these hardware events per transform\n"
+          "                      (CSV columns ev:NAME), at most 4, comma separated: perf's\n"
+          "                      generic names (branch-misses, L1-icache-load-misses,\n"
+          "                      iTLB-load-misses, stalled-cycles-frontend, ...), events\n"
+          "                      of /sys/bus/event_source/devices/*/events\n"
+          "                      (stall_frontend), PMU/FIELDS/ (cpu/event=0x79,umask=0x8/)\n"
+          "                      or rHEX (raw)\n"
           "  --fftw-measure-max N  default 65536\n"
           "  --list              print the engines of each precision and exit\n"
           "  --accuracy          instead of timing: the error of pffft (the --lib ones, or\n"
@@ -846,6 +926,17 @@ static void parse_options(int argc, char **argv, options *o) {
         if (!strcmp(o->lib[k].label, o->lib[o->nlibs].label)) die("--lib: the label '%s' is given twice", o->lib[k].label);
       }
       o->lib[o->nlibs++].path = eq + 1;
+    } else if (!strcmp(a, "--tune")) {
+      const char *eq = strchr(v, '=');
+      size_t len = eq ? (size_t)(eq - v) : 0;
+      char err[160];
+      if (len == 0 || len >= sizeof o->tune[0].label) die("--tune: expected LABEL=SPEC; got '%s'", v);
+      if (o->ntunes == MAX_LIBS + 1) die("--tune: at most %d", MAX_LIBS + 1);
+      memcpy(o->tune[o->ntunes].label, v, len);
+      o->tune[o->ntunes].label[len] = 0;
+      if (tune_of(o, o->tune[o->ntunes].label)) die("--tune: the label '%s' is given twice", o->tune[o->ntunes].label);
+      if (bench_tune_parse(eq + 1, &o->tune[o->ntunes].tune, err, sizeof err)) die("--tune %s: %s", v, err);
+      o->tune[o->ntunes++].spec = eq + 1;
     } else if (!strcmp(a, "--trials")) o->trials = int_arg(a, v, 1);
     else if (!strcmp(a, "--seeds")) o->seeds = int_arg(a, v, 1);
     else if (!strcmp(a, "--rounds")) o->rounds = int_arg(a, v, 1);
@@ -862,8 +953,18 @@ static void parse_options(int argc, char **argv, options *o) {
       if (end == v || *end) die("--seed: bad value '%s'", v);
       o->have_seed = 1;
     } else if (!strcmp(a, "--cpu")) o->pin = int_arg(a, v, 0);
+    else if (!strcmp(a, "--events")) {
+      char err[256];
+      if (bench_platform_events(v, err, sizeof err)) die("--events: %s", err);
+      o->events = v;
+    }
     else if (!strcmp(a, "--fftw-measure-max")) bench_fftw_measure_max = int_arg(a, v, 0);
     else die("%s: unknown option (see --help)", a);
+  }
+  for (int i = 0; i < o->ntunes; i++) {
+    int known = !strcmp(o->tune[i].label, "pffft");
+    for (int k = 0; k < o->nlibs; k++) known |= !strcmp(o->tune[i].label, o->lib[k].label);
+    if (!known) die("--tune %s: no --lib with this label", o->tune[i].label);
   }
 }
 
@@ -878,8 +979,10 @@ static int accuracy_main(options *o, const int *sizes, int nsizes, const char *d
   if (!o->have_seed) o->seed = 1; /* reproducible by default */
   libs[0].label = "pffft";
   libs[0].lib = NULL;
+  libs[0].tune = tune_of(o, "pffft");
   for (int i = 0; i < o->nlibs; i++) {
     libs[i].label = o->lib[i].label;
+    libs[i].tune = tune_of(o, o->lib[i].label);
     libs[i].lib = bench_dl_open(o->lib[i].path, err, sizeof err);
     if (!libs[i].lib) die("--lib %s=%s: %s", o->lib[i].label, o->lib[i].path, err);
   }
@@ -896,6 +999,7 @@ static int accuracy_main(options *o, const int *sizes, int nsizes, const char *d
     fprintf(csv, "# compiler: %s\n# pffft_simd: %s\n", BENCH_COMPILER, simd_name());
     fprintf(csv, "# target_arch: %s\n", BENCH_TARGET_ARCH[0] ? BENCH_TARGET_ARCH : "none");
     fprintf(csv, "# seed: %lu\n# seeds: %d\n# bits_only: %d\n", o->seed, o->seeds, o->bits_only);
+    write_tunings(csv, "# ", o);
     bench_accuracy_columns(csv);
   }
   failed = bench_accuracy(csv, libs, nlibs, sizes, nsizes, o->prec, o->xform, o->seeds, o->seed, o->bits_only);
@@ -936,6 +1040,7 @@ int main(int argc, char **argv) {
   if (nsizes == 0) die("no sizes to run: the keyword lists are limited to --min %d .. --max %d", o.min_n, o.max_n);
 
   g_counted = bench_platform_init(o.pin);
+  if (o.events && !g_counted) fprintf(stderr, "bench_fft: --events: no counter here, so no events either\n");
   for (int i = 0; i < 1000; i++) sample_overhead();
   if (!o.have_seed) {
     bench_snap_begin(&clock_now);
