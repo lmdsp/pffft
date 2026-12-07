@@ -97,6 +97,9 @@ elseif (PFFFT_TARGET_PROCESSOR MATCHES "^armv7(-?a|h?l)?$|^armv8l$")
     set(PFFFT_TARGET_IS_ARMV7 TRUE)
 elseif (PFFFT_TARGET_PROCESSOR STREQUAL "riscv64")
     set(PFFFT_TARGET_IS_RISCV64 TRUE)
+elseif (PFFFT_TARGET_PROCESSOR MATCHES "^(ppc|powerpc)(64)?(le)?$")
+    # PowerPC, 32- and 64-bit, either endianness: GCC and Clang take -mcpu
+    set(PFFFT_TARGET_IS_PPC TRUE)
 endif()
 
 # cmake options - depending on C/C++ compiler
@@ -106,7 +109,7 @@ endif()
 # those of an existing build directory.
 set(GCC_EXTRA_VALUES "none;neon_vfpv4;neon_rpi3_a53;neon_rpi4_a72;apple_m1")
 set(MSVC_ARCH_VALUES "none;SSE2;AVX;AVX2;AVX512")
-set(_pffft_march_desc "target architecture (-march), e.g. native, haswell, armv7-a, rv64gcv; none: the compiler's default; auto (64-bit RISC-V only): the vector extension if the build machine has it")
+set(_pffft_march_desc "target architecture (-march; -mcpu on PowerPC), e.g. native, haswell, armv7-a, rv64gcv, 7400, power8; none: the compiler's default; auto (64-bit RISC-V only): the vector extension if the build machine has it")
 set(_pffft_extra_desc "preset of additional options: neon_vfpv4, neon_rpi3_a53, neon_rpi4_a72 for 32-bit ARM hard-float; apple_m1 for Apple arm64; none")
 
 # _pffft_drop_choice_list(<cache entry>)
@@ -187,7 +190,11 @@ endforeach()
 # x86-64 and i686, float and double alike).
 #
 # The default is deliberately left alone: FMA3 needs Haswell (2013) or
-# Piledriver, and raising the baseline would break older CPUs. So just say so.
+# Piledriver, and raising the baseline would break older CPUs. On x86-64,
+# runtime dispatch (cmake/simd_dispatch.cmake) gives pffft FMA on the CPUs
+# that have it; a build that does not dispatch is told how to get it:
+# PFFFT_NO_FMA_HINT, which the dispatch report prints.
+set(PFFFT_NO_FMA_HINT "")
 if (PFFFT_TARGET_IS_X86)
     set(_pffft_have_fma FALSE)
     if (CMAKE_C_COMPILER_ID MATCHES "MSVC")
@@ -199,15 +206,15 @@ if (PFFFT_TARGET_IS_X86)
         set(_pffft_fma_arch "haswell")
         # "native" is resolved by the compiler on the build machine, so whether
         # it implies FMA is unknown here -- stay quiet rather than guess wrong
-        if ( ("${TARGET_C_ARCH}" STREQUAL "haswell") OR ("${TARGET_C_ARCH}" STREQUAL "native")
+        if ( ("${TARGET_C_ARCH}" MATCHES "^(haswell|native|x86-64-v[34])$")
              OR ("${CMAKE_C_COMPILER_FRONTEND_VARIANT}" STREQUAL "MSVC" AND "${TARGET_C_ARCH}" MATCHES "AVX2|AVX512|AVX10") )
             set(_pffft_have_fma TRUE)
         endif()
     endif()
     if (NOT _pffft_have_fma)
-        message(STATUS "TARGET_C_ARCH='${TARGET_C_ARCH}' has no FMA;"
-                       " use -DTARGET_C_ARCH=${_pffft_fma_arch} for ~40% fewer FP ops"
-                       " in the convolution loops (requires Haswell/Piledriver or later)")
+        string(CONCAT PFFFT_NO_FMA_HINT "TARGET_C_ARCH='${TARGET_C_ARCH}' has no FMA;"
+                                        " use -DTARGET_C_ARCH=${_pffft_fma_arch} for ~40% fewer FP ops"
+                                        " in the convolution loops (requires Haswell/Piledriver or later)")
     endif()
 endif()
 
@@ -499,8 +506,8 @@ function(_pffft_resolve_arch lang target out_arch)
 endfunction()
 
 # _pffft_march_option(<C|CXX> <arch> <out_option>)
-# The option that selects arch: -march=arch for gcc and clang, /arch:arch for
-# MSVC. clang-cl (Clang with MSVC's command line, e.g. Visual Studio's
+# The option that selects arch: -march=arch for gcc and clang (-mcpu=arch on
+# PowerPC, where they have no -march), /arch:arch for MSVC. clang-cl (Clang with MSVC's command line, e.g. Visual Studio's
 # -T ClangCL) takes /arch: for x86's AVX, AVX2, AVX512(F), AVX10.1 and
 # AVX10.2 only (and for IA32, SSE and SSE2 on 32-bit x86) and ignores any
 # other /arch: with a warning, so MSVC's other values are translated: SSE2
@@ -510,7 +517,9 @@ endfunction()
 # options behind /clang:. Empty: no option.
 function(_pffft_march_option lang arch out_option)
     set(_opt "-march=${arch}")
-    if (CMAKE_${lang}_COMPILER_ID MATCHES "MSVC")
+    if (PFFFT_TARGET_IS_PPC)
+        set(_opt "-mcpu=${arch}")
+    elseif (CMAKE_${lang}_COMPILER_ID MATCHES "MSVC")
         set(_opt "/arch:${arch}")
     elseif ("${CMAKE_${lang}_COMPILER_FRONTEND_VARIANT}" STREQUAL "MSVC")
         if (arch MATCHES "^(AVX|AVX2|AVX512|AVX512F|AVX10\\.[12])$")
@@ -590,6 +599,10 @@ function(target_set_c_arch_flags target)
 endfunction()
 
 function(target_set_cxx_arch_flags target)
+    # pfdsp's mixers take the SIMD backends of src/simd/ as pffft does
+    if (PFFFT_USE_HELIUM)
+        target_compile_definitions(${target} PRIVATE PFFFT_ENABLE_HELIUM=1)
+    endif()
     # WebAssembly SIMD (Emscripten or WASI-SDK / plain clang)
     if (PFFFT_TARGET_IS_WASM)
         target_compile_options(${target} PRIVATE "-msimd128")

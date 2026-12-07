@@ -48,6 +48,9 @@ target_link_libraries( test_accuracy  PFFFT ${ASANLIB} ${MATHLIB} )
 
 ######################################################
 
+add_executable( test_cpu_features  test_cpu_features.c )
+target_include_directories( test_cpu_features PRIVATE ${PFFFT_SOURCE_DIR}/src )
+
 add_executable( test_fft_factors  test_fft_factors.c )
 if (PFFFT_USE_TYPE_FLOAT)
   target_compile_definitions(test_fft_factors PRIVATE PFFFT_ENABLE_FLOAT)
@@ -161,9 +164,12 @@ endif()
 # prefetches (x86) start at tens of KiB, and on some CPUs never:
 # --prefetch=all runs the kernels with them at every size, --prefetch=none
 # those without, and both options together the split transforms with them.
+# The whole-line stores start at hundreds of KiB, or never: --whole-lines=all
+# and --whole-lines=none likewise.
 foreach( prec float double )
   if (TARGET test_pffft_${prec})
-    foreach( option split prefetch=all prefetch=none "split;--prefetch=all" )
+    foreach( option split prefetch=all prefetch=none "split;--prefetch=all"
+             whole-lines=all whole-lines=none "split;--whole-lines=all" "prefetch=all;--whole-lines=all" )
       string( REPLACE "=" "_" name "${option}" )
       string( REPLACE ";--" "_" name "${name}" )
       add_test(NAME test_pffft_${prec}_${name}
@@ -189,6 +195,11 @@ add_test(NAME test_fft_factors
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
 )
 
+add_test(NAME test_cpu_features
+  COMMAND test_cpu_features
+  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
+
 add_test(NAME test_accuracy
   COMMAND test_accuracy
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
@@ -197,6 +208,108 @@ add_test(NAME test_accuracy_split
   COMMAND test_accuracy --split
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
 )
+
+add_executable( test_simd_variants test_simd_variants.c test_simd_variants_impl.h )
+if (PFFFT_USE_TYPE_FLOAT)
+  target_compile_definitions(test_simd_variants PRIVATE PFFFT_ENABLE_FLOAT)
+endif()
+if (PFFFT_USE_TYPE_DOUBLE)
+  target_compile_definitions(test_simd_variants PRIVATE PFFFT_ENABLE_DOUBLE)
+endif()
+target_link_libraries(test_simd_variants PFFFT ${ASANLIB} ${MATHLIB})
+add_test(NAME test_simd_variants
+  COMMAND test_simd_variants
+  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
+
+# buffers aligned to 16 bytes, not 32, in every variant that takes them
+add_executable( test_pffft_align16 test_pffft_align16.c test_pffft_align16_impl.h )
+if (PFFFT_USE_TYPE_FLOAT)
+  target_compile_definitions(test_pffft_align16 PRIVATE PFFFT_ENABLE_FLOAT)
+endif()
+if (PFFFT_USE_TYPE_DOUBLE)
+  target_compile_definitions(test_pffft_align16 PRIVATE PFFFT_ENABLE_DOUBLE)
+endif()
+target_link_libraries(test_pffft_align16 PFFFT ${ASANLIB} ${MATHLIB})
+add_test(NAME test_pffft_align16
+  COMMAND test_pffft_align16
+  WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
+set_tests_properties(test_pffft_align16 PROPERTIES SKIP_RETURN_CODE 77)
+
+# the variants of double precision of an x86-64 build that dispatches at
+# run time (all AVX: x86-64-v3 and up): no aligned 32-byte moves on memory
+# (check_avx_moves.cmake), in the static library; optimised builds only
+# (unoptimised code keeps locals where it likes), not with link-time
+# optimisation (the objects hold no machine code then), and not with the
+# address sanitizer (it moves locals to a stack of its own)
+get_target_property(_pffft_ipo PFFFT INTERPROCEDURAL_OPTIMIZATION)
+if (PFFFT_DISPATCH_IDS_F64 AND PFFFT_TARGET_PROCESSOR MATCHES "^(x86_64|x64|amd64)$" AND NOT BUILD_SHARED_LIBS
+    AND NOT CMAKE_INTERPROCEDURAL_OPTIMIZATION AND NOT _pffft_ipo
+    AND NOT "${CMAKE_C_FLAGS} ${CMAKE_C_FLAGS_RELEASE}" MATCHES "-flto|/GL"
+    AND NOT PFFFT_USE_DEBUG_ASAN AND NOT "${CMAKE_C_FLAGS}" MATCHES "sanitize=address"
+    AND NOT ("${CMAKE_BUILD_TYPE}" MATCHES "^(Debug|)$" AND NOT CMAKE_CONFIGURATION_TYPES))
+  set(_objdump "${CMAKE_OBJDUMP}")
+  if (NOT _objdump OR MSVC)
+    get_filename_component(_cc_dir "${CMAKE_C_COMPILER}" DIRECTORY)
+    # clang-cl: next to it; cl: VC/Tools/MSVC/<version>/bin/Hostx64/x64, the LLVM tools in VC/Tools/Llvm
+    find_program(PFFFT_LLVM_OBJDUMP NAMES llvm-objdump
+                 HINTS "${_cc_dir}" "${_cc_dir}/../../../../../Llvm/x64/bin" "$ENV{VCINSTALLDIR}Tools/Llvm/x64/bin")
+    set(_objdump "${PFFFT_LLVM_OBJDUMP}")
+  endif()
+  # multi-config: ctest -C picks the configuration, and add_test() limits
+  # the test to the optimised ones (a test property cannot)
+  set(_avx_moves_configs "")
+  if (CMAKE_CONFIGURATION_TYPES)
+    set(_avx_moves_configs CONFIGURATIONS Release RelWithDebInfo MinSizeRel)
+  endif()
+  foreach (_id IN LISTS PFFFT_DISPATCH_IDS_F64)
+    add_test(NAME check_avx_moves_${_id} ${_avx_moves_configs}
+      COMMAND ${CMAKE_COMMAND} "-DOBJDUMP=${_objdump}" "-DLIB=$<TARGET_FILE:PFFFT>" -DMEMBER=${_id}_f64
+              -P "${CMAKE_CURRENT_SOURCE_DIR}/check_avx_moves.cmake"
+    )
+    set_tests_properties(check_avx_moves_${_id} PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
+  endforeach()
+endif()
+
+# A build with more than one SIMD variant (one that dispatches at run time)
+# runs the tests once per variant, forced through the tuning (--variant=K):
+# those of one precision up to its count (PFFFT_SIMD_VARIANT_COUNT_F32,
+# _F64), those of both up to the larger (PFFFT_SIMD_VARIANT_COUNT), where a
+# precision without variant K runs its default. A variant that this CPU
+# cannot run is skipped (exit 77).
+foreach (_v PFFFT_SIMD_VARIANT_COUNT PFFFT_SIMD_VARIANT_COUNT_F32 PFFFT_SIMD_VARIANT_COUNT_F64)
+  if (NOT ${_v})
+    set(${_v} 1)
+  endif()
+endforeach()
+function(pffft_add_variant_test name k)
+  add_test(NAME ${name}_variant${k}
+    COMMAND ${ARGN} --variant=${k}
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  )
+  set_tests_properties(${name}_variant${k} PROPERTIES SKIP_RETURN_CODE 77)
+endfunction()
+if (PFFFT_SIMD_VARIANT_COUNT GREATER 1)
+  foreach( k RANGE 1 ${PFFFT_SIMD_VARIANT_COUNT} )
+    foreach( prec float double )
+      if (prec STREQUAL "float")
+        set(_count ${PFFFT_SIMD_VARIANT_COUNT_F32})
+      else()
+        set(_count ${PFFFT_SIMD_VARIANT_COUNT_F64})
+      endif()
+      if (TARGET test_pffft_${prec} AND _count GREATER 1 AND NOT k GREATER _count)
+        pffft_add_variant_test(test_pffft_${prec} ${k} test_pffft_${prec})
+        pffft_add_variant_test(test_pffft_${prec}_split ${k} test_pffft_${prec} --split)
+        pffft_add_variant_test(test_simd_${prec} ${k} test_pffft_${prec} --test-simd)
+      endif()
+    endforeach()
+    pffft_add_variant_test(test_pffft_cpp ${k} test_pffft_cpp)
+    pffft_add_variant_test(test_pffft_cpp_11 ${k} test_pffft_cpp_11)
+    pffft_add_variant_test(test_accuracy ${k} test_accuracy)
+    pffft_add_variant_test(test_accuracy_split ${k} test_accuracy --split)
+  endforeach()
+endif()
 
 if (PFFFT_USE_FFTPACK)
   add_test(NAME test_fftpack_float
@@ -285,6 +398,69 @@ if (PFFFT_USE_TYPE_FLOAT)
   )
 endif()
 
+if (TARGET PFDSP)
+  # pfdsp's mixers, carrier generators and CIC down-converters against
+  # references, static or shared (PFDSP_STATIC_DEFINE comes from PFDSP),
+  # every SIMD variant through its tables (src/pfdsp_dispatch.h)
+  add_executable(test_pfdsp test_pfdsp.c test_pfdsp.h test_pfdsp_mixer.c test_pfdsp_carrier.c test_pfdsp_cic.c)
+  target_include_directories(test_pfdsp PRIVATE ${PFFFT_SOURCE_DIR}/src ${PFFFT_SOURCE_DIR}/include/pffft)
+  target_activate_c_compiler_warnings(test_pfdsp)
+  if (PFFFT_USE_DEBUG_ASAN)
+    target_compile_options(test_pfdsp PRIVATE "-fsanitize=address")
+  endif()
+  target_link_libraries(test_pfdsp PFDSP ${ASANLIB} ${MATHLIB})
+
+  add_test(NAME test_pfdsp
+    COMMAND test_pfdsp
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+  )
+
+  # the objects of pfdsp's variant (x86-64-v3, NEON) in a build that
+  # dispatches at run time:
+  # no weak or COMDAT definition (check_pfdsp_variant_comdat.cmake), in the
+  # static library; optimised builds only (unoptimised code may keep inline
+  # functions out of line, which is expected there), not with link-time
+  # optimisation (the objects hold no machine code then), and not with the
+  # address sanitizer (it adds COMDATs of its own)
+  get_target_property(_pfdsp_ipo PFDSP INTERPROCEDURAL_OPTIMIZATION)
+  if (PFDSP_DISPATCH_SOURCES AND NOT BUILD_SHARED_LIBS
+      AND NOT CMAKE_INTERPROCEDURAL_OPTIMIZATION AND NOT _pfdsp_ipo
+      AND NOT "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_RELEASE}" MATCHES "-flto|/GL"
+      AND NOT PFFFT_USE_DEBUG_ASAN AND NOT "${CMAKE_CXX_FLAGS}" MATCHES "sanitize=address"
+      AND NOT ("${CMAKE_BUILD_TYPE}" MATCHES "^(Debug|)$" AND NOT CMAKE_CONFIGURATION_TYPES))
+    if (WIN32 OR CYGWIN)
+      # COFF: objdump -t; MSVC and clang-cl: the LLVM one, as check_avx_moves
+      set(_pfdsp_format COFF)
+      set(_pfdsp_tool "${CMAKE_OBJDUMP}")
+      if (NOT _pfdsp_tool OR MSVC)
+        get_filename_component(_cxx_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        find_program(PFFFT_LLVM_OBJDUMP NAMES llvm-objdump
+                     HINTS "${_cxx_dir}" "${_cxx_dir}/../../../../../Llvm/x64/bin" "$ENV{VCINSTALLDIR}Tools/Llvm/x64/bin")
+        set(_pfdsp_tool "${PFFFT_LLVM_OBJDUMP}")
+      endif()
+    elseif (APPLE)
+      set(_pfdsp_format MACHO)
+      set(_pfdsp_tool "${CMAKE_NM}")
+    else()
+      set(_pfdsp_format ELF)
+      set(_pfdsp_tool "${CMAKE_NM}")
+    endif()
+    # multi-config: ctest -C picks the configuration, and add_test() limits
+    # the test to the optimised ones (a test property cannot)
+    set(_pfdsp_configs "")
+    if (CMAKE_CONFIGURATION_TYPES)
+      set(_pfdsp_configs CONFIGURATIONS Release RelWithDebInfo MinSizeRel)
+    endif()
+    string(REPLACE ";" "," _pfdsp_members "${PFDSP_DISPATCH_MEMBERS}")
+    add_test(NAME check_pfdsp_variant_comdat ${_pfdsp_configs}
+      COMMAND ${CMAKE_COMMAND} "-DTOOL=${_pfdsp_tool}" -DFORMAT=${_pfdsp_format} "-DLIB=$<TARGET_FILE:PFDSP>"
+              "-DMEMBERS=${_pfdsp_members}" "-DPREFIX=${PFDSP_DISPATCH_PREFIX}"
+              -P "${CMAKE_CURRENT_SOURCE_DIR}/check_pfdsp_variant_comdat.cmake"
+    )
+    set_tests_properties(check_pfdsp_variant_comdat PROPERTIES SKIP_REGULAR_EXPRESSION "SKIPPED:")
+  endif()
+endif()
+
 if (PFFFT_BUILD_BENCHMARKS)
   # Smoke tests of the FFT benchmark: every engine that is built in checks its
   # result and is timed briefly, at powers of two and at another size. One
@@ -300,4 +476,13 @@ if (PFFFT_BUILD_BENCHMARKS)
     COMMAND bench_fft --sizes 64,96 --rounds 10 --fftw-measure-max 0 --csv -
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
   )
+
+  # bench_pfdsp needs pfdsp as a shared library, and a system where
+  # platform.c loads one: every function once, briefly
+  if (PFFFT_USE_TYPE_FLOAT AND BUILD_SHARED_LIBS AND (WIN32 OR APPLE OR CMAKE_SYSTEM_NAME MATCHES "Linux|Android"))
+    add_test(NAME bench_pfdsp_smoke
+      COMMAND bench_pfdsp --lib this=$<TARGET_FILE:PFDSP> --sizes 128 --rounds 10 --case-seconds 0 --csv -
+      WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    )
+  endif()
 endif()

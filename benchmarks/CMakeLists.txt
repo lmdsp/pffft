@@ -1,5 +1,6 @@
 # bench_fft, the FFT benchmark: pffft, other FFT libraries and other builds of
-# pffft, measured side by side in one process. See README.md in this directory.
+# pffft, measured side by side in one process; and bench_pfdsp, the same for
+# the builds of pfdsp. See README.md in this directory.
 #
 # engines.c holds the adapters to all the libraries and is compiled once per
 # precision. A HAVE_<LIBRARY> definition tells it that a library is there.
@@ -175,6 +176,22 @@ endif()
 
 ######################################################
 
+# bench_pfdsp, the benchmark of pfdsp's hot loops (README.md): the pfdsp
+# shared libraries given with --lib, timed side by side as bench_fft times
+# pffft. It links no pfdsp: the headers give it the types only.
+if (PFFFT_USE_TYPE_FLOAT)
+  add_executable(bench_pfdsp bench_pfdsp.c bench_pfdsp_mixer.c bench_pfdsp_carrier.c bench_pfdsp_cic.c
+                 platform.c bench.h bench_pfdsp.h)
+  bench_target_setup(bench_pfdsp)
+  target_include_directories(bench_pfdsp PRIVATE ${PFFFT_SOURCE_DIR}/include/pffft)
+  target_link_libraries(bench_pfdsp ${ASANLIB} ${MATHLIB})
+  if (APPLE OR CMAKE_SYSTEM_NAME MATCHES "Linux|Android")
+    target_link_libraries(bench_pfdsp ${CMAKE_DL_LIBS})
+  endif()
+endif()
+
+######################################################
+
 # split_depth (split_sim.py): the split depth that pffft's setup chooses per
 # length and threshold, from the library's sources (split_depth_prec.c
 # includes them, once per precision, to see the setup's fields)
@@ -185,6 +202,12 @@ if (PFFFT_USE_TYPE_FLOAT AND PFFFT_USE_TYPE_DOUBLE)
   foreach (obj split_depth_f32 split_depth_f64)
     target_include_directories(${obj} PRIVATE ${PFFFT_SOURCE_DIR}/include/pffft ${PFFFT_SOURCE_DIR}/src)
     target_compile_definitions(${obj} PRIVATE PFFFT_STATIC_DEFINE)
+    # the library's SIMD choice: else they compile the default one (SSE2 on
+    # x86-64) in every build, which with MSVC is the slowest to compile
+    target_set_c_arch_flags(${obj})
+    if (NOT PFFFT_USE_SIMD)
+      target_compile_definitions(${obj} PRIVATE PFFFT_SIMD_DISABLE=1)
+    endif()
   endforeach()
   add_executable(split_depth split_depth.c ${PFFFT_SOURCE_DIR}/src/pffft_common.c
                  $<TARGET_OBJECTS:split_depth_f32> $<TARGET_OBJECTS:split_depth_f64>)

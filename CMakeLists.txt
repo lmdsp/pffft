@@ -75,6 +75,7 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/")
 include(cmake/target_optimizations.cmake)
 include(cmake/compiler_warnings.cmake)
 include(cmake/simd_backend_probe.cmake)
+include(cmake/simd_dispatch.cmake)
 find_package(PAPI)
 
 
@@ -147,8 +148,8 @@ if (MINGW)
 endif()
 
 
-set( SIMD_FLOAT_HDRS ${PFFFT_SOURCE_DIR}/src/simd/pf_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_sse1_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_altivec_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_neon_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_wasm_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_rvv_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_helium_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_scalar_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_fma_x86.h )
-set( SIMD_DOUBLE_HDRS ${PFFFT_SOURCE_DIR}/src/simd/pf_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_avx_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_wasm_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_rvv_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_scalar_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_fma_x86.h )
+set( SIMD_FLOAT_HDRS ${PFFFT_SOURCE_DIR}/src/simd/pf_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_sse1_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_altivec_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_neon_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_wasm_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_rvv_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_rvv_impl.h ${PFFFT_SOURCE_DIR}/src/simd/pf_helium_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_scalar_float.h ${PFFFT_SOURCE_DIR}/src/simd/pf_scalar_impl.h ${PFFFT_SOURCE_DIR}/src/simd/pf_fma_x86.h )
+set( SIMD_DOUBLE_HDRS ${PFFFT_SOURCE_DIR}/src/simd/pf_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_avx_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_wasm_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_rvv_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_rvv_impl.h ${PFFFT_SOURCE_DIR}/src/simd/pf_scalar_double.h ${PFFFT_SOURCE_DIR}/src/simd/pf_scalar_impl.h ${PFFFT_SOURCE_DIR}/src/simd/pf_fma_x86.h )
 
 if (PFFFT_USE_TYPE_FLOAT)
   set( FLOAT_SOURCES src/pffft.c include/pffft/pffft.h ${SIMD_FLOAT_HDRS} )
@@ -175,10 +176,33 @@ endif()
 
 ######################################################
 
-add_library(PFFFT ${FLOAT_SOURCES} ${DOUBLE_SOURCES} src/pffft_common.c src/pffft_tuning.h src/pffft_priv_impl.h include/pffft/pffft_types.h include/pffft/pffft.hpp )
+# a build that dispatches at run time (cmake/simd_dispatch.cmake) compiles
+# pffft.c and pffft_double.c each followed by its precision's SIMD variants
+# (src/variants/), and pffft_dispatch.c last
+pffft_simd_dispatch_sources(PFFFT_DISPATCH_FRONT PFFFT_DISPATCH_BACK)
+# (CMake before 3.14 refuses REMOVE_ITEM on an empty list)
+if (PFFFT_DISPATCH_FRONT AND FLOAT_SOURCES)
+  list(REMOVE_ITEM FLOAT_SOURCES src/pffft.c)
+endif()
+if (PFFFT_DISPATCH_FRONT AND DOUBLE_SOURCES)
+  list(REMOVE_ITEM DOUBLE_SOURCES src/pffft_double.c)
+endif()
+# the CPU feature detection: pf_cpu_features.h and the file per architecture
+# that it includes (listed for IDEs)
+set(PF_CPU_FEATURES_HEADERS src/pf_cpu_features.h src/cpu_features/x86.h src/cpu_features/arm32.h
+    src/cpu_features/rv64.h src/cpu_features/ppc.h)
+add_library(PFFFT ${PFFFT_DISPATCH_FRONT} ${FLOAT_SOURCES} ${DOUBLE_SOURCES} src/pffft_common.c ${PFFFT_DISPATCH_BACK} src/pffft_dispatch.h src/pffft_dispatch_impl.h src/pffft_dispatch_variant.h src/pffft_names.h ${PF_CPU_FEATURES_HEADERS} src/pffft_tuning.h src/pffft_precision_impl.h src/pffft_priv_impl.h include/pffft/pffft_types.h include/pffft/pffft.hpp )
 add_library(PFFFT::PFFFT ALIAS PFFFT)
 set_target_properties(PFFFT PROPERTIES OUTPUT_NAME "pffft")
 target_compile_definitions(PFFFT PRIVATE _USE_MATH_DEFINES)
+# pffft_common.c holds functions of both precisions (pffft_new_setup_tuned and
+# the SIMD variants): leave out the one not built
+if (NOT PFFFT_USE_TYPE_FLOAT)
+  target_compile_definitions(PFFFT PRIVATE PFFFT_COMMON_NO_FLOAT)
+endif()
+if (NOT PFFFT_USE_TYPE_DOUBLE)
+  target_compile_definitions(PFFFT PRIVATE PFFFT_COMMON_NO_DOUBLE)
+endif()
 target_activate_c_compiler_warnings(PFFFT)
 if (PFFFT_USE_SCALAR_VECT)
   target_compile_definitions(PFFFT PRIVATE PFFFT_SCALVEC_ENABLED=1)
@@ -201,7 +225,9 @@ endif()
 if (PFFFT_DISABLE_PREFETCH)
   target_compile_definitions(PFFFT PRIVATE PFFFT_DISABLE_PREFETCH=1)
 endif()
+pffft_simd_dispatch_apply(PFFFT)
 pffft_report_simd_backend(PFFFT)
+pffft_simd_dispatch_report()
 target_link_libraries( PFFFT ${ASANLIB} ${MATHLIB} )
 target_include_directories(PFFFT
   PUBLIC
@@ -226,7 +252,14 @@ endif()
 ######################################################
 
 if (PFFFT_USE_TYPE_FLOAT)
-  add_library(PFDSP src/pf_mixer.cpp include/pffft/pf_mixer.h include/pffft/pf_cplx.h src/pf_carrier.cpp include/pffft/pf_carrier.h src/pf_cic.cpp include/pffft/pf_cic.h src/fmv.h )
+  # the SIMD variants (src/pfdsp_dispatch.h) after the functions, which
+  # keep their place in the library: those of a build that dispatches at
+  # run time (cmake/simd_dispatch.cmake), then the dispatcher
+  pfdsp_simd_dispatch_sources(PFDSP_DISPATCH_SOURCES)
+  add_library(PFDSP src/pf_mixer.cpp include/pffft/pf_mixer.h include/pffft/pf_cplx.h src/pf_carrier.cpp include/pffft/pf_carrier.h src/pf_cic.cpp include/pffft/pf_cic.h
+              ${PFDSP_DISPATCH_SOURCES}
+              src/pfdsp_dispatch.cpp src/pfdsp_dispatch_mixer.cpp src/pfdsp_dispatch_carrier.cpp
+              src/pfdsp_dispatch.h src/pfdsp_dispatch_mixer.h src/pfdsp_dispatch_carrier.h src/pfdsp_dispatch_names.h ${PF_CPU_FEATURES_HEADERS} include/pffft/pfdsp.h )
   set_property(TARGET PFDSP PROPERTY CXX_STANDARD 11)
   set_property(TARGET PFDSP PROPERTY CXX_STANDARD_REQUIRED ON)
   set_target_properties(PFDSP PROPERTIES OUTPUT_NAME "pfdsp")
@@ -240,7 +273,9 @@ if (PFFFT_USE_TYPE_FLOAT)
   else()
       target_compile_definitions(PFDSP PRIVATE PFFFT_SIMD_DISABLE=1)
   endif()
-  target_link_libraries( PFDSP ${MATHLIB} )
+  pfdsp_simd_dispatch_apply(PFDSP)
+  pfdsp_simd_dispatch_report()
+  target_link_libraries( PFDSP ${ASANLIB} ${MATHLIB} )
   target_include_directories(PFDSP
     PUBLIC
       $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -258,7 +293,7 @@ if (PFFFT_USE_TYPE_FLOAT)
   endif()
   if (INSTALL_PFDSP)
       set(INSTALL_TARGETS ${INSTALL_TARGETS} PFDSP)
-      set(INSTALL_HEADERS ${INSTALL_HEADERS} include/pffft/pf_mixer.h include/pffft/pf_cplx.h include/pffft/pf_carrier.h include/pffft/pf_cic.h)
+      set(INSTALL_HEADERS ${INSTALL_HEADERS} include/pffft/pf_mixer.h include/pffft/pf_cplx.h include/pffft/pf_carrier.h include/pffft/pf_cic.h include/pffft/pfdsp.h)
   endif()
 endif()
 

@@ -1,5 +1,6 @@
 
 #include "pffft.h"
+#include "pffft_double.h"
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -59,10 +60,21 @@ PFFFT_EXPORT int pffftd_is_power_of_two(int N) { return is_power_of_two(N); }
    row of pffft_tuning.h that matches the CPU this runs on.
    ------------------------------------------------------------------------ */
 
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "pffft_tuning.h"
+#ifdef PFFFT_DISPATCH
+/* 32-bit Arm: the SIMD variants need the CPU's features (getauxval()); a
+   build with one variant does not call it, so that its shared library
+   imports nothing more (pf_cpu_features.h). 64-bit RISC-V: likewise
+   (riscv_hwprobe and getauxval()), and PowerPC (getauxval()). */
+#  define PF_CPU_FEATURES_ARM_DETECT
+#  define PF_CPU_FEATURES_RISCV_DETECT
+#  define PF_CPU_FEATURES_PPC_DETECT
+#endif
+#include "pf_cpu_features.h"
 
 typedef struct cpu_info {
   int arch;          /* PFFFT_CPU_* */
@@ -72,25 +84,13 @@ typedef struct cpu_info {
                         core (of its cluster or CCD where shared); 0 if unknown */
   char vendor_text[13]; /* x86: cpuid's vendor string */
   int hybrid;        /* x86: cores of two kinds, whose caches differ (cache[] is 0) */
+  unsigned features; /* x86: PF_X86_*; 32-bit Arm, 64-bit RISC-V and PowerPC, in
+                        a build that dispatches at run time: PF_ARM_*, PF_RV_*,
+                        PF_PPC_* (pf_cpu_features.h); 0 if not detected */
 } cpu_info;
 
-/* ---- x86: cpuid ----
-   not ARM64EC, which defines _M_X64 too, and whose cpuid would describe the
-   emulated x86 CPU */
-#if (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64EC)
-#  if defined(_MSC_VER)
-#    include <intrin.h>
-static void cpuid(unsigned leaf, unsigned sub, unsigned r[4]) {
-  int v[4];
-  __cpuidex(v, (int)leaf, (int)sub);
-  r[0] = (unsigned)v[0]; r[1] = (unsigned)v[1]; r[2] = (unsigned)v[2]; r[3] = (unsigned)v[3];
-}
-#  else
-#    include <cpuid.h>
-static void cpuid(unsigned leaf, unsigned sub, unsigned r[4]) {
-  __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
-}
-#  endif
+/* ---- x86: cpuid (pf_cpu_features.h) ---- */
+#if defined(PF_X86_CPUID)
 
 /* the cache sizes from the deterministic cache parameters, leaf 4 or
    0x8000001D: 1 if any were found */
@@ -99,7 +99,7 @@ static int x86_caches(unsigned leaf, cpu_info *c) {
   int found = 0;
   for (i = 0; i < 16; i++) {
     unsigned type, level;
-    cpuid(leaf, i, r);
+    pf_cpuid(leaf, i, r);
     type = r[0] & 0x1f;
     level = (r[0] >> 5) & 7;
     if (!type) break;
@@ -113,7 +113,7 @@ static int x86_caches(unsigned leaf, cpu_info *c) {
 
 static void cpu_detect(cpu_info *c) {
   unsigned r[4], max, ext;
-  cpuid(0, 0, r);
+  pf_cpuid(0, 0, r);
   max = r[0];
   memcpy(c->vendor_text, &r[1], 4);
   memcpy(c->vendor_text + 4, &r[3], 4);
@@ -125,26 +125,26 @@ static void cpu_detect(cpu_info *c) {
             : !strcmp(c->vendor_text, "HygonGenuine") ? X86_HYGON : 0;
   if (max >= 1) {
     unsigned family, model;
-    cpuid(1, 0, r);
+    pf_cpuid(1, 0, r);
     family = (r[0] >> 8) & 0xf;
     model = (r[0] >> 4) & 0xf;
     if (family == 0xf) family += (r[0] >> 20) & 0xff;
     if (family == 6 || family >= 0xf) model |= ((r[0] >> 16) & 0xf) << 4;
     c->id = family << 8 | model;
   }
-  cpuid(0x80000000, 0, r);
+  pf_cpuid(0x80000000, 0, r);
   ext = r[0];
   if (c->vendor == X86_AMD || c->vendor == X86_HYGON) {
     /* 0x8000001D with the topology extensions; the L3 is that of a CCD */
     int topoext = 0;
     if (ext >= 0x80000001) {
-      cpuid(0x80000001, 0, r);
+      pf_cpuid(0x80000001, 0, r);
       topoext = (r[2] >> 22) & 1;
     }
     if ((!topoext || ext < 0x8000001D || !x86_caches(0x8000001D, c)) && ext >= 0x80000006) {
-      cpuid(0x80000005, 0, r);
+      pf_cpuid(0x80000005, 0, r);
       c->cache[0] = (size_t)(r[2] >> 24) << 10;
-      cpuid(0x80000006, 0, r);
+      pf_cpuid(0x80000006, 0, r);
       c->cache[1] = (size_t)(r[2] >> 16) << 10;
       c->cache[2] = (size_t)(r[3] >> 18) << 19;
     }
@@ -156,12 +156,13 @@ static void cpu_detect(cpu_info *c) {
      and the L1 data caches of the two kinds differ (48 and 32 KiB). The
      rows' fixed values serve them better than a size from either. */
   if (max >= 7) {
-    cpuid(7, 0, r);
+    pf_cpuid(7, 0, r);
     if ((r[3] >> 15) & 1) {
       c->hybrid = 1;
       c->cache[0] = c->cache[1] = c->cache[2] = 0;
     }
   }
+  c->features = pf_x86_features();
 }
 
 /* ---- Arm, Linux and Android: /proc/cpuinfo and sysfs ---- */
@@ -298,6 +299,19 @@ static void cpu_detect(cpu_info *c) {
 }
 #endif
 
+/* the CPU, and on 32-bit Arm, 64-bit RISC-V and PowerPC its features
+   where they are detected */
+static void cpu_find(cpu_info *c) {
+  cpu_detect(c);
+#if defined(PF_ARM_HWCAP)
+  c->features = pf_arm_features();
+#elif defined(PF_RV_HWPROBE)
+  c->features = pf_rv_features();
+#elif defined(PF_PPC_HWCAP)
+  c->features = pf_ppc_features();
+#endif
+}
+
 /* The CPU, found once per process where atomics allow it: a thread that
    finds it first publishes it, the others use it or find it themselves. */
 #if defined(__GNUC__) || defined(__clang__)
@@ -310,7 +324,7 @@ static void cpu_get(cpu_info *c) {
     return;
   }
   memset(c, 0, sizeof *c);
-  cpu_detect(c);
+  cpu_find(c);
   if (__atomic_compare_exchange_n(&g_cpu_state, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
     g_cpu = *c;
     __atomic_store_n(&g_cpu_state, 2, __ATOMIC_RELEASE);
@@ -326,7 +340,7 @@ static void cpu_get(cpu_info *c) {
     return;
   }
   memset(c, 0, sizeof *c);
-  cpu_detect(c);
+  cpu_find(c);
   if (_InterlockedCompareExchange(&g_cpu_state, 1, 0) == 0) {
     g_cpu = *c;
     _InterlockedExchange(&g_cpu_state, 2);
@@ -335,7 +349,7 @@ static void cpu_get(cpu_info *c) {
 #else
 static void cpu_get(cpu_info *c) {
   memset(c, 0, sizeof *c);
-  cpu_detect(c);
+  cpu_find(c);
 }
 #endif
 
@@ -368,6 +382,10 @@ void pffft_priv_cpu_tuning(pffft_tuning_t *t) {
   t->prefetch_min_real = rule_value(&r->prefetch_min_real, &c);
   t->prefetch_min_complex = rule_value(&r->prefetch_min_complex, &c);
   t->radix6_max = rule_value(&r->radix6_max, &c);
+  t->whole_lines_min_real = rule_value(&r->whole_lines_min_real, &c);
+  t->whole_lines_min_complex = rule_value(&r->whole_lines_min_complex, &c);
+  t->variant = 0; /* the best variant this CPU runs: a tuning saved here works on any CPU */
+  t->reserved = 0;
 }
 
 static void cache_text(char *buf, size_t n, const char *name, size_t bytes) {
@@ -395,3 +413,97 @@ static int cpu_describe(char *buf, int len) {
 
 PFFFT_EXPORT int pffft_cpu_describe(char *buf, int len) { return cpu_describe(buf, len); }
 PFFFT_EXPORT int pffftd_cpu_describe(char *buf, int len) { return cpu_describe(buf, len); }
+
+
+/* ------------------------------------------------------------------------
+   The SIMD variants (pffft_tuning_t.variant). A build that dispatches at run
+   time (PFFFT_DISPATCH) has several per precision: pffft_dispatch.c holds
+   its public functions, and asks here for the CPU's features. Any other
+   build has one, the backend its compiler targets, variant 1.
+   CMake leaves out a precision the build does not have
+   (PFFFT_COMMON_NO_FLOAT, PFFFT_COMMON_NO_DOUBLE); a build by hand of one
+   precision defines it too.
+   ------------------------------------------------------------------------ */
+
+#ifdef PFFFT_DISPATCH
+
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
+__attribute__((visibility("hidden")))
+#endif
+unsigned pffft_priv_cpu_features(void) {
+  cpu_info c;
+  cpu_get(&c);
+  return c.features;
+}
+
+#else /* one variant per precision */
+
+/* The functions of pffft.c and pffft_double.c that are called here are
+   hidden: in an ELF shared library a call to an exported one goes through
+   the PLT, and a new entry there would move all the code of the library.
+   pffft.c gives two exported functions hidden names (aliases) for that. */
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+#  define PFFFT_PRIV_HIDDEN __attribute__((visibility("hidden")))
+#  define PFFFT_PRIV_ALIASES 1
+#else
+#  define PFFFT_PRIV_HIDDEN
+#endif
+
+#if !defined(PFFFT_COMMON_NO_FLOAT) || !defined(PFFFT_COMMON_NO_DOUBLE)
+/* whether tuning asks for a variant this build has: 0, the best, or 1;
+   a caller that knows no field variant asks for none */
+static int simd_variant_ok(const pffft_tuning_t *tuning) {
+  if (!tuning || tuning->size < offsetof(pffft_tuning_t, variant) + sizeof tuning->variant) return 1;
+  return tuning->variant == 0 || tuning->variant == 1;
+}
+#endif
+
+#ifndef PFFFT_COMMON_NO_FLOAT
+PFFFT_PRIV_HIDDEN PFFFT_Setup *pffft_priv_new_setup_tuned(int N, pffft_transform_t transform,
+                                                         const pffft_tuning_t *tuning);
+#  ifdef PFFFT_PRIV_ALIASES
+PFFFT_PRIV_HIDDEN const char *pffft_priv_simd_arch(void);
+PFFFT_PRIV_HIDDEN int pffft_priv_validate_simd_ex(FILE *DbgOut);
+#  else
+PFFFT_EXPORT int validate_pffft_simd_ex(FILE *DbgOut);
+#    define pffft_priv_simd_arch pffft_simd_arch
+#    define pffft_priv_validate_simd_ex validate_pffft_simd_ex
+#  endif
+
+PFFFT_Setup *pffft_new_setup_tuned(int N, pffft_transform_t transform, const pffft_tuning_t *tuning) {
+  return simd_variant_ok(tuning) ? pffft_priv_new_setup_tuned(N, transform, tuning) : NULL;
+}
+const char *pffft_default_variant(void) { return pffft_priv_simd_arch(); }
+const char *pffft_variant_in_use(const PFFFT_Setup *setup) { return setup ? pffft_priv_simd_arch() : NULL; }
+const char *pffft_variant_name(int k) { return k == 1 ? pffft_priv_simd_arch() : NULL; }
+/* for the tests: validate_pffft_simd_ex() of variant k; -1 if the build
+   lacks it, -2 if this CPU cannot run it */
+PFFFT_EXPORT int validate_pffft_simd_variant_ex(int k, FILE *DbgOut) {
+  return k == 1 ? pffft_priv_validate_simd_ex(DbgOut) : -1;
+}
+#endif
+
+#ifndef PFFFT_COMMON_NO_DOUBLE
+PFFFT_PRIV_HIDDEN PFFFTD_Setup *pffftd_priv_new_setup_tuned(int N, pffft_transform_t transform,
+                                                           const pffft_tuning_t *tuning);
+#  ifdef PFFFT_PRIV_ALIASES
+PFFFT_PRIV_HIDDEN const char *pffftd_priv_simd_arch(void);
+PFFFT_PRIV_HIDDEN int pffftd_priv_validate_simd_ex(FILE *DbgOut);
+#  else
+PFFFT_EXPORT int validate_pffftd_simd_ex(FILE *DbgOut);
+#    define pffftd_priv_simd_arch pffftd_simd_arch
+#    define pffftd_priv_validate_simd_ex validate_pffftd_simd_ex
+#  endif
+
+PFFFTD_Setup *pffftd_new_setup_tuned(int N, pffft_transform_t transform, const pffft_tuning_t *tuning) {
+  return simd_variant_ok(tuning) ? pffftd_priv_new_setup_tuned(N, transform, tuning) : NULL;
+}
+const char *pffftd_default_variant(void) { return pffftd_priv_simd_arch(); }
+const char *pffftd_variant_in_use(const PFFFTD_Setup *setup) { return setup ? pffftd_priv_simd_arch() : NULL; }
+const char *pffftd_variant_name(int k) { return k == 1 ? pffftd_priv_simd_arch() : NULL; }
+PFFFT_EXPORT int validate_pffftd_simd_variant_ex(int k, FILE *DbgOut) {
+  return k == 1 ? pffftd_priv_validate_simd_ex(DbgOut) : -1;
+}
+#endif
+
+#endif /* PFFFT_DISPATCH */

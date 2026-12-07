@@ -9,9 +9,11 @@ adb, or an iPhone attached to a Mac. It answers three questions:
    than other lengths, and where do the caches show?
 3. Did a change make pffft faster or slower?
 
-The other two programs here, `bench_pf_mixer_float` and `bench_pf_conv_float`,
-measure the mixers (PFDSP) and the direct convolution kernels of `pf_conv`,
-one build per architecture option; this file is about bench_fft only.
+`bench_pfdsp` does the same for pfdsp, the mixers, carrier generators and
+CIC decimators (section "bench_pfdsp: the mixers" below). The other two
+programs here, `bench_pf_mixer_float` and `bench_pf_conv_float`, measure the
+mixers (PFDSP) and the direct convolution kernels of `pf_conv`, one build per
+architecture option; the rest of this file is about bench_fft.
 
 ## Quick start
 
@@ -56,6 +58,7 @@ python3 benchmarks/run.py -- --sizes 1024,4096 --prec f32 --trials 3   # after -
 python3 benchmarks/compare.py master .                   # the working tree against master
 python3 benchmarks/compare.py c14802c master --target android -o cmp.csv
 python3 benchmarks/compare.py master master --cmake B="-T ClangCL"  # Windows: clang-cl vs MSVC
+python3 benchmarks/compare.py master . --bench mixers     # pfdsp (bench_pfdsp) instead of pffft
 python3 benchmarks/compare_many.py master a=HEAD~2 b=HEAD~1 c=HEAD --sizes 32,64,1024 -o many.csv
 python3 benchmarks/compare_many.py base=HEAD s8m=HEAD --tune s8m=split=8m --sizes 1048576  # a tuning
 python3 benchmarks/tune.py                               # the best thresholds for this CPU
@@ -86,8 +89,14 @@ uv run --with matplotlib python3 benchmarks/plot.py mac-cmp.csv ios-cmp.csv --na
   (`--loss`), with its range, as the Losses section of a PR lists them.
   `--cmake A="ARGS"` (B, or `*` for both) builds a side with more CMake
   arguments: two compilers, e.g. `--cmake B="-T ClangCL"` for clang-cl
-  against MSVC; `accuracy.py` takes the same option.
-  `--fftw` adds FFTW as a reference. `compare.py X X` shows the noise floor.
+  against MSVC; `accuracy.py` takes the same option. `--tune A=SPEC` (B,
+  or `*`) changes a side's tuning as `bench_fft --tune` does: e.g.
+  `--tune B=variant=2` times B's SIMD variant 2, and bench_fft refuses to
+  start if B's library cannot run it on this CPU. The report says which
+  SIMD variant each side ran (the CSV's `simd` column). `accuracy.py`
+  takes `--tune` too (docs/accuracy.md: "SIMD variants").
+  `--fftw` adds FFTW as a reference. `compare.py X X` shows the noise floor
+  (with equal tunings).
   `-o` saves the measurements of all launches as one CSV, for plot.py;
   `--report FILE` prints the tables of such a CSV again.
   Each revision builds with its own defaults, so v1.0.0 and v1.1.0 get no
@@ -100,17 +109,21 @@ uv run --with matplotlib python3 benchmarks/plot.py mac-cmp.csv ios-cmp.csv --na
   LABEL=SPEC` makes the setups of `pffft@LABEL` with a changed tuning (as
   `bench_fft --tune`, see `--help`): e.g. `split=8m`, `prefetch=never`. A
   label with a `--tune` loads its commit's library itself, so that tunings
-  of one commit run the same code. `--cmake LABEL="ARGS"` builds a label's
-  library with more CMake arguments (`*` for every label), e.g. a generic
-  x86 build or `-DPFFFT_DISABLE_PREFETCH=ON`.
+  of one commit run the same code; `variant=K` forces SIMD variant K, and the
+  report starts with the variant each revision ran. `--cmake LABEL="ARGS"`
+  builds a label's library with more CMake arguments (`*` for every
+  label), e.g. a generic x86 build or `-DPFFFT_DISABLE_PREFETCH=ON`.
   `--pads LIST` compares revisions at matched code layouts (see "Code
-  layout" below).
+  layout" below). `--in-place` times every revision in place too
+  (`pffft-ip@LABEL`), which keeps two arrays live instead of four: where a
+  result depends on how much data stays in cache, it moves between them.
 - **layout.py** shows where the code of a library lies: its functions'
   addresses, `loops LIB`: where the loops start (modulo 64 and 32), and
   `diff A B`: which functions two libraries have different code in, with
   the addresses taken out.
-- **tune.py** sweeps each threshold of pffft's tuning (split and prefetch,
-  for real and complex transforms each, the prefetch on x86 only; radix-6)
+- **tune.py** sweeps each threshold of pffft's tuning (split, prefetch and
+  whole-line stores, for real and complex transforms each, the prefetch on
+  x86 only; radix-6)
   over its range in one build, every value a `--tune` of the
   same library, and prints per kind and precision the speed of each value
   against the CPU's default, the best one, and the row for
@@ -246,6 +259,7 @@ how, and what was found.
 | `pffft-ip` | this tree, `pffft_transform_ordered` in place | f32, f64 | as pffft | one array and the work array, as Ooura's FFT and FFTPACK run; only with `--engines` |
 | `pffft-un` | this tree, `pffft_transform` | f32, f64 | as pffft | the spectrum in pffft's internal order: no reordering; only with `--engines` |
 | `pffft@L` | a pffft shared library, `--lib L=PATH`, `pffft_transform_ordered` | those it has | as pffft | what compare.py measures |
+| `pffft-ip@L` | the same library, in place | those it has | as pffft | one array and the work array; only with `--engines` (compare_many.py `--in-place`) |
 | `fftpack` | `src/fftpack.c` | f32, f64 | any | |
 | `fftw-est`, `fftw-meas` | FFTW 3.3.10 from `FFTW3_ROOT` | f32, f64 | any; `fftw-meas` up to `--fftw-measure-max` (65536) | FFTW_ESTIMATE plans from a cost model, at once, as pffft sets up; FFTW_MEASURE plans by timing candidate algorithms first (about 5 s at n = 262144 on an M2, outside the timing), an advantage no other engine takes |
 | `kissfft` | submodule `kissfft` | f32 | any (real: even) | |
@@ -365,6 +379,106 @@ There is one row per engine, precision (`f32`, `f64`), transform kind
 | `ghz` | the clock of the clean batches (cycles per ns, median) |
 | `clock` | that clock relative to the batches of other engines around them, median; below 0.98 the cycles were charged for it (see above); empty with one engine or without a counter |
 
+## bench_pfdsp: the mixers
+
+`bench_pfdsp` times the 30 hot loops of pfdsp (`pf_mixer.h`, `pf_carrier.h`,
+`pf_cic.h`) in pfdsp shared libraries, side by side in one process, with
+bench_fft's method: batches of calls on the same block, the fastest batch in
+cycles, the libraries taking turns in random order, several trials. It links
+no pfdsp of its own: every library comes from `--lib LABEL=PATH` and is the
+engine `pfdsp@LABEL`; a function that a library lacks (an older revision) is
+skipped for it, with a note. Each library's state is made by its own init
+functions (rate 0.0123 cycles per sample, phase 0; CIC decimation 16), and a
+stateful loop's state runs on from call to call, as in a stream.
+
+```sh
+cmake -S . -B build-shared -DBUILD_SHARED_LIBS=ON && cmake --build build-shared --target PFDSP
+cmake --build build --target bench_pfdsp
+build/benchmarks/bench_pfdsp --lib a=build-shared/libpfdsp.so --sizes 64,1024 --funcs shift_math_cc
+```
+
+`--sizes` (default 64, 256, 1024, 8192 and 1048576) gives
+the block length n in samples, complex samples for complex data; for the
+CIC decimators n counts input samples, and a call makes n/16 outputs.
+A function skips a size that breaks its length rule (`--list` prints the
+rules): the SSE loops hang unless n is a multiple of 4, and
+`shift_limited_unroll_inp_c` unless it is one of 128 in older libraries
+(the benchmark keeps that rule); the recursive
+oscillators need 8, the generators 4.
+The `_sse_` loops run only where the library's
+`have_sse_shift_mixer_impl()` says they exist (in older libraries only
+with SSE, or NEON through sse2neon). The largest default size, 2 to 16 MB a block, is for the outer
+caches, not for memory: it fits a large L2 or L3 (16 MB on an Apple M2, 32 MB
+on an AMD EPYC 9V45), so a test of memory bandwidth needs a larger `--sizes`.
+The input is random (floats in [-1, 1), any 16- or 8-bit value) and is copied
+in before each trial, and for an in-place loop again every 10000 calls,
+between batches: the recursive oscillators do not keep the magnitude
+exactly, so that a block they work on in place grows or shrinks with every
+call. In the first trial each library makes one call on the same input, and
+the outputs must agree, the floats within rounding, the 16-bit values
+exactly; a disagreement, or NaN, infinity or a value left unwritten, is noted
+on stderr and makes the exit status 1. Nothing checks the outputs against a
+reference: two libraries that are wrong alike pass. `shift_table_cc` took
+table index 0 for every sample in older libraries, so its outputs disagree
+between an older library and a newer one.
+
+The CSV is bench_fft's (`--csv`, below), with `# bench: pfdsp` and a
+`# lib LABEL: PATH` line per library in the header: `xform` names the
+function, `prec` its element type (`f32` for float and complex float data,
+`s16`, `cs16` for complex 16-bit, `cu8`), `pairs` counts calls per batch,
+and the costs are per call; `mflops` is empty. `simd` is the library's
+`pfdsp_default_variant()`, where it has one.
+
+`compare.py --bench mixers` compares two revisions of pfdsp the way it
+compares pffft: it builds bench_pfdsp from the working tree and each
+revision's libpfdsp (CMake target `PFDSP`, shared, in build directories of
+their own), and prints a table per function, per call, with the losses
+under them. `--funcs` and `--sizes` go to bench_pfdsp, `--cmake`,
+`--launches`, `--trials`, `-o`, `--report` and `--loss` work as for the FFT;
+`--fftw`, `--tune`, `--prec` and `--xform` are refused. The local target
+builds C and C++ for this CPU (`TARGET_C_ARCH` and `TARGET_CXX_ARCH`
+native; with MSVC `AVX512` or `AVX2`, as the CPU has them), so a side that
+is to be the default build needs `TARGET_CXX_ARCH=none`; e.g. master's
+default build against master built for x86-64-v3:
+
+```sh
+python3 benchmarks/compare.py origin/master origin/master --bench mixers \
+    --cmake A=-DTARGET_CXX_ARCH=none --cmake B=-DTARGET_CXX_ARCH=x86-64-v3
+python3 benchmarks/compare.py master . --bench mixers --funcs shift_math_cc,cicddc_cu8_c --sizes 1024
+```
+
+A revision whose default build dispatches at run time (README, "x86-64:
+runtime SIMD dispatch") runs the mixers and carrier generators of x86-64-v3
+on a CPU that has it, and bench_pfdsp cannot force a variant (the `simd`
+column says which one ran). Its plain baseline then needs
+`-DPFFFT_SIMD_VARIANTS_FILE=` (empty) as well, and the cost of the dispatch is the
+dispatch build against the code built for x86-64-v3 without it:
+
+```sh
+python3 benchmarks/compare.py master . --bench mixers \
+    --cmake A=-DTARGET_CXX_ARCH=x86-64-v3 --cmake B=-DTARGET_CXX_ARCH=none
+```
+
+In a `ci_dispatch.py` table such a compare is an entry of `compares` with
+these options in its `args`. The workflow puts the entry's `compare_args`
+before every compare's `args`: give a mixers compare its own `--sizes` (the
+last one counts), and do not put it in an entry whose `compare_args` has
+`--prec`, `--xform`, `--tune` or `--fftw`. On the ubuntu-26.04 runners gcc targets AVX2
+by default (AGENTS.md, "Runtime SIMD dispatch"), so there the default side
+is the plain x86-64 baseline only with the flags spelled out:
+
+```sh
+python3 benchmarks/compare.py origin/master origin/master --bench mixers \
+    --cmake "A=-DTARGET_CXX_ARCH=none '-DCMAKE_CXX_FLAGS=-march=x86-64 -mtune=generic'" \
+    --cmake B=-DTARGET_CXX_ARCH=x86-64-v3
+```
+
+On the Windows runners the compiler is MSVC, which gets `TARGET_CXX_ARCH`
+as `/arch:` unchanged and has no `/arch:x86-64-v3`. There the x86-64-v3
+side needs `-DTARGET_CXX_ARCH=AVX2`, MSVC's nearest to x86-64-v3, or both
+sides clang-cl, `--cmake "*=-T ClangCL"`, which translates x86-64-v3 to its
+`-march`.
+
 ## CMake options and tests
 
 | Option | Default | Effect |
@@ -380,4 +494,5 @@ There is one row per engine, precision (`f32`, `f64`), transform kind
 `ctest --test-dir build -R bench_fft` (with Visual Studio or Xcode add
 `-C Release`) runs the two smoke tests, `bench_fft_smoke` (table, n = 64, 96,
 128) and `bench_fft_csv` (CSV, n = 64, 96): every engine's self-check and a
-short timing, under a second each.
+short timing, under a second each. A build with `-DBUILD_SHARED_LIBS=ON` also
+runs `bench_pfdsp_smoke`: every pfdsp function once, briefly, at n = 128.

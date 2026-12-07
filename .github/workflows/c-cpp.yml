@@ -34,7 +34,10 @@ jobs:
 
   # 64-bit RISC-V, cross-compiled and run under qemu. TARGET_C_ARCH=none, the
   # default, must leave -march to the toolchain, as on every other target, so
-  # the build runs wherever the toolchain's code runs. TARGET_C_ARCH=auto
+  # the build runs wherever the toolchain's code runs; where the toolchain
+  # has no V (rv64gc), it dispatches at run time (cmake/simd_dispatch.cmake):
+  # the variant rv64_v of src/variants/rv64.cmake, with -march=rv64gcv on its
+  # own sources, runs where the CPU has V. TARGET_C_ARCH=auto
   # enables the vector extension, V, if the build machine has it. qemu takes
   # its CPU model from QEMU_CPU: build_cpu is the machine the configure-time
   # probe runs on, test_cpu the one the tests run on, so a binary built on a
@@ -47,6 +50,7 @@ jobs:
       matrix:
         include:
           # Ubuntu 26.04's gcc 15 targets the RVA23 profile, which has V
+          # dispatch: what cmake must report for it (check-riscv64-build.sh)
           - name: RVA23 toolchain, default
             os: ubuntu-26.04
             gcc: ""
@@ -55,6 +59,7 @@ jobs:
             test_cpu: rva23u64,vlen=256
             backend: RVV
             march: ""
+            dispatch: "off (rv64_v: the compiler's flags enable it already)"
           - name: RVA23 toolchain, auto
             os: ubuntu-26.04
             gcc: ""
@@ -63,6 +68,7 @@ jobs:
             test_cpu: rva23u64,vlen=256
             backend: RVV
             march: ""
+            dispatch: "off (TARGET_C_ARCH=auto"
           # Ubuntu 24.04's gcc 14 targets rv64gc, without V. Its default,
           # gcc 13, compiles the RVV backend to scalar code (see below).
           - name: rv64gc toolchain, default, built with V, run without
@@ -73,6 +79,19 @@ jobs:
             test_cpu: rv64,v=false
             backend: 4xScalar
             march: ""
+            dispatch: "float: 4xScalar + rv64_v, double: 4xScalar + rv64_v (rv64_v: -march=rv64gcv)"
+          # the same with Clang (Ubuntu 24.04's, 18; gcc 14's cross toolchain
+          # for the C and C++ libraries)
+          - name: rv64gc toolchain, Clang, default
+            os: ubuntu-24.04
+            gcc: "-14"
+            clang: true
+            arch: none
+            build_cpu: rv64,v=true,vlen=256,vext_spec=v1.0
+            test_cpu: rv64,v=false
+            backend: 4xScalar
+            march: ""
+            dispatch: "float: 4xScalar + rv64_v, double: 4xScalar + rv64_v (rv64_v: -march=rv64gcv)"
           - name: rv64gc toolchain, auto, with V
             os: ubuntu-24.04
             gcc: "-14"
@@ -81,6 +100,7 @@ jobs:
             test_cpu: rv64,v=true,vlen=256,vext_spec=v1.0
             backend: RVV
             march: rv64gcv
+            dispatch: "off (TARGET_C_ARCH=auto"
           - name: rv64gc toolchain, auto, without V
             os: ubuntu-24.04
             gcc: "-14"
@@ -89,6 +109,7 @@ jobs:
             test_cpu: rv64,v=false
             backend: 4xScalar
             march: ""
+            dispatch: "off (TARGET_C_ARCH=auto"
           # no emulator: nothing to probe, and nothing to run the tests on
           - name: rv64gc toolchain, auto, no emulator
             os: ubuntu-24.04
@@ -98,6 +119,7 @@ jobs:
             test_cpu: ""
             backend: 4xScalar
             march: ""
+            dispatch: "off (TARGET_C_ARCH=auto"
           # gcc 13 selects the RVV backend but emits scalar code for it, which
           # cmake must report, with a warning
           - name: gcc 13, rv64gcv
@@ -108,6 +130,17 @@ jobs:
             test_cpu: rv64,v=true,vlen=256,vext_spec=v1.0
             backend: RVV (scalar code)
             march: rv64gcv
+            dispatch: "off (TARGET_C_ARCH=rv64gcv"
+          # and so leaves the variant out: no dispatch, the baseline everywhere
+          - name: gcc 13, default
+            os: ubuntu-24.04
+            gcc: "-13"
+            arch: none
+            build_cpu: rv64,v=true,vlen=256,vext_spec=v1.0
+            test_cpu: rv64,v=true,vlen=256,vext_spec=v1.0
+            backend: 4xScalar
+            march: ""
+            dispatch: "off (rv64_v: GNU 13"
     env:
       GCC: ${{ matrix.gcc }}
       ARCH: ${{ matrix.arch }}
@@ -115,12 +148,13 @@ jobs:
       TEST_CPU: ${{ matrix.test_cpu }}
       BACKEND: ${{ matrix.backend }}
       MARCH: ${{ matrix.march }}
+      DISPATCH: ${{ matrix.dispatch }}
       # cmake options for the cross toolchain, and for qemu to run what it
       # builds, expanded unquoted below: no value may contain a space
       CROSS: >-
         -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=riscv64
-        -DCMAKE_C_COMPILER=riscv64-linux-gnu-gcc${{ matrix.gcc }}
-        -DCMAKE_CXX_COMPILER=riscv64-linux-gnu-g++${{ matrix.gcc }}
+        ${{ matrix.clang && '-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++' || format('-DCMAKE_C_COMPILER=riscv64-linux-gnu-gcc{0} -DCMAKE_CXX_COMPILER=riscv64-linux-gnu-g++{0}', matrix.gcc) }}
+        ${{ matrix.clang && '-DCMAKE_C_COMPILER_TARGET=riscv64-linux-gnu -DCMAKE_CXX_COMPILER_TARGET=riscv64-linux-gnu' || '' }}
         -DCMAKE_FIND_ROOT_PATH=/usr/riscv64-linux-gnu
       EMULATOR: "-DCMAKE_CROSSCOMPILING_EMULATOR=qemu-riscv64;-L;/usr/riscv64-linux-gnu"
 
@@ -146,6 +180,33 @@ jobs:
       run: QEMU_CPU="$TEST_CPU" ctest --test-dir build_riscv64 --output-on-failure
     - name: check the backend and -march
       run: bash .github/scripts/check-riscv64-build.sh build_riscv64 configure_riscv64.log
+    # a build that dispatches: the variant each CPU gets, and every test on
+    # each (VLEN 128, the least V has, to 1024), with V and without
+    - name: the variant each CPU gets, and the tests
+      if: startsWith(matrix.dispatch, 'float:')
+      run: |
+        check() {  # <qemu CPU model> <variant expected>
+          echo "::group::-cpu $1"
+          QEMU_CPU="$1" qemu-riscv64 -L /usr/riscv64-linux-gnu build_riscv64/tests/test_cpu_features \
+            || { echo "::error::test_cpu_features under -cpu $1"; exit 1; }
+          QEMU_CPU="$1" qemu-riscv64 -L /usr/riscv64-linux-gnu build_riscv64/tests/test_simd_variants \
+            --expect-count-f32=2 --expect-count-f64=2 --expect-default-f32="$2" --expect-default-f64="$2" \
+            || { echo "::error::-cpu $1: wrong variant"; exit 1; }
+          QEMU_CPU="$1" ctest --test-dir build_riscv64 --output-on-failure --parallel 4 \
+            || { echo "::error::ctest under -cpu $1"; exit 1; }
+          echo "::endgroup::"
+        }
+        check rv64,v=false 4xScalar
+        check rv64,v=true,vlen=128,vext_spec=v1.0 RVV/rv64_v
+        check rv64,v=true,vlen=256,vext_spec=v1.0 RVV/rv64_v
+        check rv64,v=true,vlen=1024,vext_spec=v1.0 RVV/rv64_v
+    # a build that does not dispatch has one variant per precision, the
+    # baseline, everywhere
+    - name: one variant
+      if: "!startsWith(matrix.dispatch, 'float:') && matrix.test_cpu != ''"
+      run: |
+        QEMU_CPU="$TEST_CPU" qemu-riscv64 -L /usr/riscv64-linux-gnu build_riscv64/tests/test_simd_variants \
+          --expect-count-f32=1 --expect-count-f64=1
     # auto chooses the -march itself, so a -march in the compiler flags as
     # well is a contradiction, which configuring must reject
     - name: TARGET_C_ARCH=auto rejects a -march in the flags
@@ -231,9 +292,10 @@ jobs:
           || { echo "::error::the backend report does not say it could not see the project's -march"; exit 1; }
     # a multi-config build reports the backend of one configuration, Debug
     # unless CMAKE_TRY_COMPILE_CONFIGURATION says otherwise; an option for
-    # another configuration must not count
+    # another configuration must not count. Runtime dispatch counts every
+    # configuration: one that enables V already leaves the variant out.
     - name: the backend report follows the configuration it probes
-      if: matrix.arch == 'none' && matrix.gcc == '-14'
+      if: matrix.arch == 'none' && matrix.gcc == '-14' && !matrix.clang
       run: |
         sudo apt-get install -y ninja-build
         echo 'add_compile_options("$<$<CONFIG:Release>:-march=rv64gcv>")' > release_v.cmake
@@ -248,6 +310,8 @@ jobs:
         report
         grep -qF "float: 4xScalar, double: 4xScalar (Debug configuration)" multi.log \
           || { echo "::error::the Debug report counted a Release-only -march"; exit 1; }
+        grep -qF "Runtime SIMD dispatch for PFFFT: off (rv64_v: the compiler's flags enable it already)" multi.log \
+          || { grep "Runtime SIMD dispatch for PFFFT" multi.log; echo "::error::dispatch missed the Release -march"; exit 1; }
         report -DCMAKE_TRY_COMPILE_CONFIGURATION=Release
         grep -qF "float: RVV, double: RVV (Release configuration)" multi.log \
           || { echo "::error::the Release report missed its -march"; exit 1; }
@@ -263,30 +327,38 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # dispatches at run time: tests run on test_cpu and on
+          # test_cpu_v, with V, too
           - name: default, built with V, run without
             arch: none
             build_cpu: rv64,v=true,vlen=256,vext_spec=v1.0
             test_cpu: rv64,v=false
+            test_cpu_v: rv64,v=true,vlen=128,vext_spec=v1.0
             backend: 4xScalar
             march: ""
+            dispatch: "float: 4xScalar + rv64_v, double: 4xScalar + rv64_v (rv64_v: -march=rv64gcv)"
           - name: auto, VLEN 256
             arch: auto
             build_cpu: rv64,v=true,vlen=256,vext_spec=v1.0
             test_cpu: rv64,v=true,vlen=256,vext_spec=v1.0
             backend: RVV
             march: rv64gcv_zvl256b
+            dispatch: "off (TARGET_C_ARCH=auto"
           - name: auto, VLEN 128
             arch: auto
             build_cpu: rv64,v=true,vlen=128,vext_spec=v1.0
             test_cpu: rv64,v=true,vlen=128,vext_spec=v1.0
             backend: RVV
             march: rv64gcv
+            dispatch: "off (TARGET_C_ARCH=auto"
     env:
       ARCH: ${{ matrix.arch }}
       BUILD_CPU: ${{ matrix.build_cpu }}
       TEST_CPU: ${{ matrix.test_cpu }}
       BACKEND: ${{ matrix.backend }}
       MARCH: ${{ matrix.march }}
+      DISPATCH: ${{ matrix.dispatch }}
+      TEST_CPU_V: ${{ matrix.test_cpu_v }}
 
     steps:
     - uses: actions/checkout@v7
@@ -299,7 +371,7 @@ jobs:
         # gcc 14, as gcc 13 compiles the RVV backend to scalar code
         docker run --rm --platform linux/riscv64 -v "$PWD:/src" -w /src \
           -e BUILD_TYPE -e TESTS_ONLY \
-          -e ARCH -e BUILD_CPU -e TEST_CPU -e BACKEND -e MARCH \
+          -e ARCH -e BUILD_CPU -e TEST_CPU -e TEST_CPU_V -e BACKEND -e MARCH -e DISPATCH \
           ubuntu:24.04 bash -c '
             set -eo pipefail
             apt-get -qq update
@@ -313,8 +385,204 @@ jobs:
               2>&1 | tee configure_riscv64.log
             cmake --build build_riscv64 -j $(nproc)
             QEMU_CPU="$TEST_CPU" ctest --test-dir build_riscv64 --output-on-failure
+            if [ -n "$TEST_CPU_V" ]; then
+              QEMU_CPU="$TEST_CPU" build_riscv64/tests/test_simd_variants --expect-default-f32=4xScalar --expect-default-f64=4xScalar
+              QEMU_CPU="$TEST_CPU_V" build_riscv64/tests/test_simd_variants --expect-default-f32=RVV/rv64_v --expect-default-f64=RVV/rv64_v
+              QEMU_CPU="$TEST_CPU_V" ctest --test-dir build_riscv64 --output-on-failure
+            fi
             OBJDUMP=objdump bash .github/scripts/check-riscv64-build.sh build_riscv64 configure_riscv64.log
           '
+
+  # 32-bit Arm, hard-float (armhf), cross-compiled and run under qemu: the
+  # toolchain's baseline has no NEON (Ubuntu's gcc and clang: ARMv7-A with
+  # VFPv3-D16), so float
+  # dispatches to the NEON variants (src/variants/armv7.cmake: NEON, and NEON
+  # with VFPv4's fused multiply-add), pfdsp's mixers and carrier generators
+  # to NEON. qemu takes
+  # its CPU model from QEMU_CPU: a cortex-a7 has NEON and VFPv4, a
+  # cortex-a9 NEON without VFPv4, and a cortex-a9 without NEON (qemu leaves
+  # out NEON only with the upper 16 double registers) the baseline's VFPv3.
+  build_armhf_qemu:
+    name: armhf dispatch under qemu (${{ matrix.cc }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cc: gcc
+            os: ubuntu-26.04
+          - cc: clang
+            os: ubuntu-24.04
+    env:
+      CC_KIND: ${{ matrix.cc }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v7
+    - name: install the armhf cross toolchain and qemu
+      run: |
+        sudo apt-get -qq update
+        sudo apt-get install -y gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf qemu-user
+    - name: configure and build
+      run: |
+        set -o pipefail
+        # cmake options for the cross toolchain and qemu, for every build below
+        CROSS=(-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=arm -DCMAKE_FIND_ROOT_PATH=/usr/arm-linux-gnueabihf
+               "-DCMAKE_CROSSCOMPILING_EMULATOR=qemu-arm;-L;/usr/arm-linux-gnueabihf")
+        if [ "$CC_KIND" = gcc ]; then
+          CROSS+=(-DCMAKE_C_COMPILER=arm-linux-gnueabihf-gcc -DCMAKE_CXX_COMPILER=arm-linux-gnueabihf-g++)
+          arm-linux-gnueabihf-gcc --version | head -1
+        else
+          CROSS+=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+                  -DCMAKE_C_COMPILER_TARGET=arm-linux-gnueabihf -DCMAKE_CXX_COMPILER_TARGET=arm-linux-gnueabihf)
+          clang --version | head -1
+        fi
+        configure() {  # <build dir> <expected text of the report for PFFFT> <cmake options>
+          cmake -S . -B "$1" -DCMAKE_BUILD_TYPE=$BUILD_TYPE $NO_BENCH_FFTS $TESTS_ONLY "${CROSS[@]}" "${@:3}" | tee "$1.log"
+          grep -qF "Runtime SIMD dispatch for PFFFT: $2" "$1.log" || { echo "::error::$1: expected '$2'"; exit 1; }
+        }
+        configure build "float: 4xScalar + armv7_neon + armv7_neon_vfpv4, double: 4xScalar (armv7_neon: -march=armv7-a -mfpu=neon; armv7_neon_vfpv4: -march=armv7-a -mfpu=neon-vfpv4)"
+        grep -qF "Runtime SIMD dispatch for PFDSP: scalar + NEON (mixer, carrier" build.log \
+          || { echo "::error::pfdsp does not dispatch"; exit 1; }
+        cmake --build build --parallel
+        # NEON in the compiler's flags: float dispatches between NEON and
+        # NEON with VFPv4, pfdsp does not
+        NEON="-march=armv7-a -mfpu=neon"
+        configure build_neon "float: NEON + armv7_neon_vfpv4, double: 4xScalar" "-DCMAKE_C_FLAGS=$NEON" \
+          "-DCMAKE_CXX_FLAGS=$NEON"
+        grep -qF "Runtime SIMD dispatch for PFDSP: off (armv7_neon: the compiler's flags enable it already)" build_neon.log \
+          || { echo "::error::build_neon: pfdsp dispatches"; exit 1; }
+        # builds that do not dispatch
+        # pfdsp's mixers with NEON on ARMv7
+        cmake --build build_neon --parallel --target test_pfdsp
+        QEMU_CPU=cortex-a7 qemu-arm -L /usr/arm-linux-gnueabihf build_neon/tests/test_pfdsp
+        configure build_target "off (TARGET_C_ARCH=armv7-a" -DTARGET_C_ARCH=armv7-a -DTARGET_C_EXTRA=neon_vfpv4
+        configure build_scalar "off (PFFFT_USE_SCALAR_VECT=OFF" -DPFFFT_USE_SCALAR_VECT=OFF
+        # ARMv8-A in AArch32 with NEON: pfdsp's mixers with NEON there too
+        # (run on qemu's ARMv8 CPU)
+        V8="-march=armv8-a -mfpu=neon-fp-armv8"
+        configure build_v8 "off (armv7_neon: the compiler's flags enable it already; armv7_neon_vfpv4: the compiler's flags enable it already)" \
+          "-DCMAKE_C_FLAGS=$V8" "-DCMAKE_CXX_FLAGS=$V8"
+        cmake --build build_v8 --parallel --target test_pfdsp
+        QEMU_CPU=max qemu-arm -L /usr/arm-linux-gnueabihf build_v8/tests/test_pfdsp
+    - name: the variant each CPU gets, and the tests
+      run: |
+        check() {  # <qemu CPU model> <variant expected for float> <for pfdsp>
+          echo "::group::-cpu $1"
+          QEMU_CPU="$1" qemu-arm -L /usr/arm-linux-gnueabihf build/tests/test_cpu_features \
+            || { echo "::error::test_cpu_features under -cpu $1"; exit 1; }
+          QEMU_CPU="$1" qemu-arm -L /usr/arm-linux-gnueabihf build/tests/test_simd_variants \
+            --expect-count-f32=3 --expect-count-f64=1 --expect-default-f32="$2" --expect-default-f64=4xScalar \
+            || { echo "::error::-cpu $1: wrong variant"; exit 1; }
+          QEMU_CPU="$1" qemu-arm -L /usr/arm-linux-gnueabihf build/tests/test_pfdsp --expect-count=2 --expect-default="$3" \
+            > pfdsp.log 2>&1 || { tail -30 pfdsp.log; echo "::error::test_pfdsp under -cpu $1"; exit 1; }
+          QEMU_CPU="$1" ctest --test-dir build --output-on-failure --parallel 4 || { echo "::error::ctest under -cpu $1"; exit 1; }
+          echo "::endgroup::"
+        }
+        check cortex-a7 NEON/armv7_neon_vfpv4 NEON
+        check cortex-a9 NEON/armv7_neon NEON
+        check cortex-a9,neon=off,vfp-d32=off 4xScalar scalar
+
+  # Big-endian PowerPC, 32- and 64-bit, under qemu-user: runtime SIMD dispatch
+  # between 4xScalar and AltiVec (float). Debian's cross compilers: its ppc64
+  # gcc targets POWER4, without AltiVec (Ubuntu's targets POWER7, and its C
+  # library needs one). qemu's 970 and POWER5+ clear 32 bytes with dcbz,
+  # where glibc's memset expects 128 (the cache line): every test runs on the
+  # 32-bit CPUs and on the POWER7 (AltiVec, the variant's code without VSX),
+  # the 970 (AltiVec) and the POWER5+ (none) check the choice only.
+  build_ppc_qemu:
+    name: PowerPC dispatch under qemu (${{ matrix.cc }})
+    runs-on: ubuntu-24.04
+    container: debian:trixie
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC_KIND: ${{ matrix.cc }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v7
+    - name: install the PowerPC cross toolchains and qemu
+      run: |
+        apt-get -qq update
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake ninja-build qemu-user \
+          binutils-multiarch clang gcc-14-powerpc-linux-gnu g++-14-powerpc-linux-gnu \
+          gcc-14-powerpc64-linux-gnu g++-14-powerpc64-linux-gnu gcc-14-powerpc64le-linux-gnu g++-14-powerpc64le-linux-gnu
+    - name: configure and build
+      run: |
+        set -o pipefail
+        configure() {  # <build dir> <target triple> <CMAKE_SYSTEM_PROCESSOR> <expected text of the report for PFFFT> <cmake options>
+          local cross=(-G Ninja -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=$3 -DCMAKE_FIND_ROOT_PATH=/usr/$2
+                       "-DCMAKE_CROSSCOMPILING_EMULATOR=qemu-$3;-L;/usr/$2")
+          if [ "$CC_KIND" = gcc ]; then
+            cross+=(-DCMAKE_C_COMPILER=$2-gcc-14 -DCMAKE_CXX_COMPILER=$2-g++-14)
+          else
+            cross+=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+                    -DCMAKE_C_COMPILER_TARGET=$2 -DCMAKE_CXX_COMPILER_TARGET=$2)
+          fi
+          cmake -S . -B "$1" -DCMAKE_BUILD_TYPE=$BUILD_TYPE $NO_BENCH_FFTS $TESTS_ONLY -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            "${cross[@]}" "${@:5}" | tee "$1.log"
+          grep -qF "Runtime SIMD dispatch for PFFFT: $4" "$1.log" || { echo "::error::$1: expected '$4'"; exit 1; }
+          grep -qF "Runtime SIMD dispatch for PFDSP: off (" "$1.log" || { echo "::error::$1: pfdsp dispatches"; exit 1; }
+        }
+        DISPATCH="float: 4xScalar + ppc_altivec, double: 4xScalar (ppc_altivec: -maltivec)"
+        COVERED="off (ppc_altivec: the compiler's flags enable it already)"
+        # 32-bit: no AltiVec in either compiler's default target
+        configure build_ppc powerpc-linux-gnu ppc "$DISPATCH"
+        cmake --build build_ppc --parallel
+        # AltiVec instructions in the variant's object only
+        bash .github/scripts/check-altivec-code.sh build_ppc/libpffft.a none some
+        # 64-bit: Debian's gcc targets POWER4 (no AltiVec), Clang enables
+        # AltiVec for 64-bit big-endian PowerPC whatever -mcpu says
+        if [ "$CC_KIND" = gcc ]; then
+          configure build_ppc64 powerpc64-linux-gnu ppc64 "$DISPATCH"
+          cmake --build build_ppc64 --parallel
+          OBJDUMP=powerpc64-linux-gnu-objdump bash .github/scripts/check-altivec-code.sh build_ppc64/libpffft.a none some
+        else
+          configure build_ppc64 powerpc64-linux-gnu ppc64 "$COVERED"
+        fi
+        # builds that do not dispatch
+        configure build_altivec powerpc-linux-gnu ppc "$COVERED" -DCMAKE_C_FLAGS=-maltivec
+        # a target CPU: -mcpu, as GCC and Clang for PowerPC have no -march
+        configure build_7400 powerpc-linux-gnu ppc "off (TARGET_C_ARCH=7400" -DTARGET_C_ARCH=7400 -DTARGET_CXX_ARCH=7400
+        grep -qF "Detected SIMD backend for PFFFT: float: ALTIVEC" build_7400.log || { echo "::error::build_7400: no AltiVec"; exit 1; }
+        cmake --build build_7400 --parallel
+        bash .github/scripts/check-altivec-code.sh build_7400/libpffft.a some
+        configure build_scalar powerpc-linux-gnu ppc "off (PFFFT_USE_SCALAR_VECT=OFF" -DPFFFT_USE_SCALAR_VECT=OFF
+        configure build_off powerpc-linux-gnu ppc "off (PFFFT_SIMD_VARIANTS_FILE has no variant)" -DPFFFT_SIMD_VARIANTS_FILE=
+        configure build_ppc64le powerpc64le-linux-gnu ppc64le "off (no variants for ppc64le)"
+    - name: the variant each CPU gets, and the tests
+      run: |
+        check() {  # <build dir> <qemu CPU model> <variant expected for float> <run the tests: 1 or 0>
+          local qemu=qemu-ppc root=/usr/powerpc-linux-gnu
+          [ "$1" = build_ppc64 ] && qemu=qemu-ppc64 root=/usr/powerpc64-linux-gnu
+          echo "::group::$1 -cpu $2"
+          QEMU_CPU="$2" $qemu -L $root $1/tests/test_cpu_features \
+            || { echo "::error::test_cpu_features under -cpu $2"; exit 1; }
+          QEMU_CPU="$2" $qemu -L $root $1/tests/test_simd_variants \
+            --expect-count-f32=2 --expect-count-f64=1 --expect-default-f32="$3" --expect-default-f64=4xScalar \
+            || { echo "::error::$1 -cpu $2: wrong variant"; exit 1; }
+          if [ "$4" = 1 ]; then
+            QEMU_CPU="$2" ctest --test-dir $1 --output-on-failure --parallel 4 || { echo "::error::ctest under -cpu $2"; exit 1; }
+          fi
+          echo "::endgroup::"
+        }
+        check build_ppc G3 4xScalar 1
+        check build_ppc 7400 ALTIVEC/ppc_altivec 1
+        check build_ppc e600 ALTIVEC/ppc_altivec 0
+        if [ "$CC_KIND" = gcc ]; then
+          check build_ppc64 power5+ 4xScalar 0
+          check build_ppc64 970 ALTIVEC/ppc_altivec 0
+          check build_ppc64 power7 ALTIVEC/ppc_altivec 1
+        fi
+        # TARGET_C_ARCH=7400: the AltiVec backend without dispatch
+        echo "::group::build_7400 -cpu 7400"
+        QEMU_CPU=7400 ctest --test-dir build_7400 --output-on-failure --parallel 4 || { echo "::error::build_7400: ctest under -cpu 7400"; exit 1; }
+        echo "::endgroup::"
 
   build_cortex_m55_qemu:
     runs-on: ubuntu-26.04
@@ -342,6 +610,299 @@ jobs:
       run: ctest --test-dir build_m55 --output-on-failure -E "^bench_"
 
   # Linux and macOS, natively
+  # Runtime SIMD dispatch on x86-64 (cmake/simd_dispatch.cmake): one library
+  # with the compiler's baseline and x86-64-v3. Every runner has AVX2, so every
+  # variant runs and no test may be skipped, and x86-64-v3 must be the default.
+  # "gcc v4" adds a variant of its own, x86-64-v4: it runs where the runner
+  # has AVX-512 (and is then the default), and is skipped elsewhere.
+  build_x86_dispatch:
+    name: x86-64 dispatch (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: gcc, os: ubuntu-26.04, cc: gcc, cxx: g++, opts: "", v4: false }
+          - { name: clang, os: ubuntu-26.04, cc: clang, cxx: clang++, opts: "", v4: false }
+          - { name: gcc shared, os: ubuntu-26.04, cc: gcc, cxx: g++, opts: "-DBUILD_SHARED_LIBS=ON", v4: false }
+          - { name: Apple clang, os: macos-26-intel, cc: cc, cxx: c++, opts: "", v4: false }
+          - { name: gcc v4, os: ubuntu-26.04, cc: gcc, cxx: g++, opts: "", v4: true }
+    defaults:
+      run:
+        shell: bash  # -eo pipefail: ctest's status survives the tee
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      OPTS: ${{ matrix.opts }}
+      V4: ${{ matrix.v4 }}
+    steps:
+    - uses: actions/checkout@v7
+    - name: configure, build and test
+      run: |
+        # a compiler whose default target is x86-64-v3 already does not
+        # dispatch (as it should): give it the plain x86-64 baseline here
+        $CC --version | head -1
+        BASE=""
+        if echo | $CC -dM -E - | grep -q "__AVX2__"; then
+          echo "::notice::$CC targets AVX2 by default: built with -march=x86-64"
+          BASE="-march=x86-64 -mtune=generic"
+        fi
+        if [ "$V4" = true ]; then  # the table with x86_64_v4 too
+          sed -E 's/^# (pffft_variant\(x86_64_v4)/\1/' src/variants/x86_64.cmake > v4.cmake
+          OPTS="$OPTS -DPFFFT_SIMD_VARIANTS_FILE:FILEPATH=v4.cmake"
+        fi
+        # OPTS is split into words on purpose
+        # shellcheck disable=SC2086
+        cmake -S . -B build -DCMAKE_BUILD_TYPE=$BUILD_TYPE $NO_BENCH_FFTS $OPTS \
+          "-DCMAKE_C_FLAGS=$BASE" "-DCMAKE_CXX_FLAGS=$BASE" | tee configure.log
+        # the variants, and the ones this runner must skip (exit 77): a v4
+        # variant where the CPU lacks AVX-512
+        EXPECT="float: SSE1 + x86_64_v3, double: SSE2 + x86_64_v3"
+        COUNT=2 DEF32=SSE1/x86_64_v3 DEF64=AVX/x86_64_v3 SKIP="^$"
+        if [ "$V4" = true ]; then
+          EXPECT="float: SSE1 + x86_64_v3 + x86_64_v4, double: SSE2 + x86_64_v3 + x86_64_v4"
+          COUNT=3
+          if grep -qw avx512vl /proc/cpuinfo && grep -qw avx512bw /proc/cpuinfo && grep -qw avx512dq /proc/cpuinfo; then
+            DEF32=SSE1/x86_64_v4 DEF64=AVX/x86_64_v4
+          else
+            echo "::notice::this runner has no AVX-512: the v4 variant's tests are skipped"
+            SKIP="_variant3 "
+          fi
+        fi
+        grep -qF "Runtime SIMD dispatch for PFFFT: $EXPECT" configure.log \
+          || { echo "::error::the build does not dispatch as expected"; exit 1; }
+        grep -qF "Runtime SIMD dispatch for PFDSP: x86-64 + x86-64-v3 (mixer, carrier" configure.log \
+          || { echo "::error::pfdsp does not dispatch"; exit 1; }
+        cmake --build build --parallel 2>&1 | tee build.log
+        if grep -q "beyond its requirements" build.log; then echo "::error::a variant's flags enable more than it requires"; exit 1; fi
+        ctest --test-dir build --output-on-failure | tee ctest.log
+        if grep -E "\(Skipped\)|Not Run" ctest.log | grep -vE "$SKIP"; then echo "::error::tests skipped that this CPU runs"; exit 1; fi
+        grep -q "100% tests passed" ctest.log || { echo "::error::tests failed"; exit 1; }
+        grep -qE "test_pffft_align16 \.+ +Passed" ctest.log || { echo "::error::test_pffft_align16 did not pass"; exit 1; }
+        if ! echo "$OPTS" | grep -q "BUILD_SHARED_LIBS=ON"; then
+          grep -qE "check_avx_moves_x86_64_v3 \.+ +Passed" ctest.log || { echo "::error::the move check did not pass"; exit 1; }
+          grep -qE "check_pfdsp_variant_comdat \.+ +Passed" ctest.log || { echo "::error::the COMDAT check did not pass"; exit 1; }
+        fi
+        build/tests/test_simd_variants --expect-count=$COUNT --expect-default-f32=$DEF32 --expect-default-f64=$DEF64
+        build/tests/test_pfdsp --expect-count=2 --expect-default=x86-64-v3
+    - name: the shared library exports no variant
+      if: contains(matrix.opts, 'BUILD_SHARED_LIBS=ON')
+      run: |
+        nm -D --defined-only build/libpffft.so > pffft.syms  # under -e, a failing nm fails the step
+        if grep -E "pffftd?_(baseline|x86_64_v[0-9])_" pffft.syms; then
+          echo "::error::a variant's symbols are exported"; exit 1
+        fi
+        nm -D --defined-only build/libpfdsp.so > pfdsp.syms  # under -e, a failing nm fails the step
+        if grep -E "pfdsp_x86_64" pfdsp.syms; then
+          echo "::error::a pfdsp variant's symbols are exported"; exit 1
+        fi
+
+  build_win_x86_dispatch:
+    name: x86-64 dispatch (${{ matrix.name }})
+    runs-on: windows-2025-vs2026
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: MSVC, toolset: "" }
+          - { name: clang-cl, toolset: "-T ClangCL" }
+    defaults:
+      run:
+        shell: bash
+    env:
+      TOOLSET: ${{ matrix.toolset }}
+    steps:
+    - uses: actions/checkout@v7
+    - name: configure, build and test
+      run: |
+        # TOOLSET is split into words on purpose
+        # shellcheck disable=SC2086
+        cmake -S . -B build -G "Visual Studio 18 2026" -A x64 $TOOLSET -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
+          $NO_BENCH_FFTS | tee configure.log
+        grep -qF "Runtime SIMD dispatch for PFFFT: float: SSE1 + x86_64_v3, double: SSE2 + x86_64_v3" configure.log \
+          || { echo "::error::the build does not dispatch"; exit 1; }
+        grep -qF "Runtime SIMD dispatch for PFDSP: x86-64 + x86-64-v3 (mixer, carrier" configure.log \
+          || { echo "::error::pfdsp does not dispatch"; exit 1; }
+        cmake --build build --config $BUILD_TYPE 2>&1 | tee build.log
+        if grep -q "beyond its requirements" build.log; then echo "::error::a variant's flags enable more than it requires"; exit 1; fi
+        ctest --test-dir build -C $BUILD_TYPE --output-on-failure | tee ctest.log
+        if grep -qE "\(Skipped\)|Not Run" ctest.log; then echo "::error::tests skipped on a CPU with AVX2"; exit 1; fi
+        grep -q "100% tests passed" ctest.log || { echo "::error::tests failed"; exit 1; }
+        grep -qE "test_pffft_align16 \.+ +Passed" ctest.log || { echo "::error::test_pffft_align16 did not pass"; exit 1; }
+        grep -qE "check_avx_moves_x86_64_v3 \.+ +Passed" ctest.log || { echo "::error::the move check did not pass"; exit 1; }
+        grep -qE "check_pfdsp_variant_comdat \.+ +Passed" ctest.log || { echo "::error::the COMDAT check did not pass"; exit 1; }
+        build/tests/$BUILD_TYPE/test_simd_variants.exe --expect-count=2 --expect-default-f32=SSE1/x86_64_v3 --expect-default-f64=AVX/x86_64_v3
+        build/tests/$BUILD_TYPE/test_pfdsp.exe --expect-count=2 --expect-default=x86-64-v3
+    - name: x86_64_v4 built (its flags with this compiler; the runner has no AVX-512), x86_64_v3's requirements spelled with |
+      run: |
+        # the table with x86_64_v4 too, and x86_64_v3's requirements as single
+        # features joined with |: the definition must reach cl intact
+        sed -E -e 's/^# (pffft_variant\(x86_64_v4)/\1/' \
+          -e 's/^(pffft_variant\(x86_64_v3 +f32,f64 +)PF_X86_V3/\1"PF_X86_V2 | PF_X86_AVX | PF_X86_AVX2 | PF_X86_FMA | PF_X86_BMI1 | PF_X86_BMI2 | PF_X86_F16C | PF_X86_LZCNT | PF_X86_MOVBE"/' \
+          src/variants/x86_64.cmake > v4.cmake
+        grep -q '"PF_X86_V2 |' v4.cmake || { echo "::error::the table was not edited"; exit 1; }
+        # TOOLSET is split into words on purpose
+        # shellcheck disable=SC2086
+        cmake -S . -B build_v4 -G "Visual Studio 18 2026" -A x64 $TOOLSET -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
+          $NO_BENCH_FFTS -DPFFFT_SIMD_VARIANTS_FILE:FILEPATH=v4.cmake | tee configure_v4.log
+        grep -qF "float: SSE1 + x86_64_v3 + x86_64_v4, double: SSE2 + x86_64_v3 + x86_64_v4" configure_v4.log \
+          || { echo "::error::x86_64_v4 is not built"; exit 1; }
+        cmake --build build_v4 --config $BUILD_TYPE --target test_simd_variants 2>&1 | tee build_v4.log
+        if grep -q "beyond its requirements" build_v4.log; then echo "::error::x86_64_v4's flags enable more than it requires"; exit 1; fi
+        # x86_64_v3 must run (x86_64_v4 too, where the runner has AVX-512)
+        build_v4/tests/$BUILD_TYPE/test_simd_variants.exe --expect-count=3 | tee variants_v4.log
+        test "$(grep -c "this CPU runs 1 2" variants_v4.log)" = 2 || { echo "::error::x86_64_v3 does not run"; exit 1; }
+
+  # The variant chosen on CPUs with less than x86-64-v3, emulated by qemu; and
+  # the builds that do not dispatch.
+  build_x86_dispatch_qemu:
+    name: x86-64 dispatch under qemu
+    # not 26.04: its system libraries are built for x86-64-v3, which the
+    # older CPUs below cannot run
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v7
+    - name: install qemu
+      run: sudo apt-get -qq update && sudo apt-get install -y qemu-user
+    - name: build
+      run: |
+        # the plain x86-64 baseline, whatever the compiler's default: the
+        # baseline must run on the oldest of the CPUs below
+        gcc --version | head -1
+        echo | gcc -dM -E - | grep -E "__AVX2__|__FMA__" || echo "gcc's default target: no AVX2"
+        BASE="-march=x86-64 -mtune=generic"
+        cmake -S . -B build -DCMAKE_BUILD_TYPE=$BUILD_TYPE $NO_BENCH_FFTS $TESTS_ONLY \
+          "-DCMAKE_C_FLAGS=$BASE" "-DCMAKE_CXX_FLAGS=$BASE"
+        cmake --build build --parallel
+    - name: the variant each CPU gets
+      run: |
+        check() {  # <qemu CPU model> <variant expected for float> <for double> <for pfdsp>
+          echo "::group::-cpu $1"
+          qemu-x86_64 -cpu "$1" build/tests/test_simd_variants --expect-count=2 \
+            --expect-default-f32="$2" --expect-default-f64="$3" || { echo "::error::-cpu $1: wrong variant"; exit 1; }
+          qemu-x86_64 -cpu "$1" build/tests/test_pfdsp --expect-count=2 --expect-default="$4" > pfdsp.log 2>&1 \
+            || { tail -30 pfdsp.log; echo "::error::test_pfdsp under -cpu $1"; exit 1; }
+          for t in test_pffft_float test_pffft_double test_accuracy test_pffft_align16; do
+            qemu-x86_64 -cpu "$1" build/tests/$t > $t.log 2>&1 || { tail -30 $t.log; echo "::error::$t under -cpu $1"; exit 1; }
+          done
+          qemu-x86_64 -cpu "$1" build/tests/test_pffastconv --no-bench --quick > conv.log 2>&1 \
+            || { tail -30 conv.log; echo "::error::test_pffastconv under -cpu $1"; exit 1; }
+          echo "::endgroup::"
+        }
+        check Westmere SSE1 SSE2 x86-64
+        check SandyBridge SSE1 SSE2 x86-64
+        check Haswell-noTSX SSE1/x86_64_v3 AVX/x86_64_v3 x86-64-v3
+        check Haswell-noTSX,-bmi2 SSE1 SSE2 x86-64
+        check Haswell-noTSX,-xsave SSE1 SSE2 x86-64
+    - name: builds that do not dispatch, and a partial baseline that does
+      run: |
+        # the C code (PFFFT) and the C++ code (PFDSP) decide each with its own
+        # options and flags
+        configure() {  # <build dir> <expected text of the report for PFFFT> <for PFDSP> <cmake options>
+          cmake -S . -B "$1" -DCMAKE_BUILD_TYPE=$BUILD_TYPE $NO_BENCH_FFTS $TESTS_ONLY "${@:4}" | tee "$1.log"
+          grep -qF "Runtime SIMD dispatch for PFFFT: $2" "$1.log" || { echo "::error::$1: expected '$2'"; exit 1; }
+          grep -qF "Runtime SIMD dispatch for PFDSP: $3" "$1.log" || { echo "::error::$1: expected '$3' for PFDSP"; exit 1; }
+        }
+        BASE="-march=x86-64 -mtune=generic"
+        PFFFT_ON="float: SSE1 + x86_64_v3, double: SSE2 + x86_64_v3"
+        PFDSP_ON="x86-64 + x86-64-v3 (mixer, carrier"
+        COVERED="off (x86_64_v3: the compiler's flags enable it already)"
+        configure build_off "off (PFFFT_SIMD_VARIANTS_FILE has no variant)" "off (PFFFT_SIMD_VARIANTS_FILE has no variant)" \
+          -DPFFFT_SIMD_VARIANTS_FILE=
+        configure build_target "off (TARGET_C_ARCH=haswell" "off (TARGET_CXX_ARCH=haswell" \
+          -DTARGET_C_ARCH=haswell -DTARGET_CXX_ARCH=haswell
+        configure build_v3flags "$COVERED" "$PFDSP_ON" "-DCMAKE_C_FLAGS=-march=x86-64-v3"
+        configure build_cxx_v3flags "$PFFFT_ON" "$COVERED" "-DCMAKE_CXX_FLAGS=-march=x86-64-v3"
+        configure build_cxx_native "$PFFFT_ON" "off (TARGET_CXX_ARCH=native" -DTARGET_CXX_ARCH=native
+        configure build_avx "float: SSE1 + x86_64_v3, double: AVX + x86_64_v3" "$PFDSP_ON" "-DCMAKE_C_FLAGS=$BASE -mavx"
+        for d in build_v3flags build_avx; do cmake --build $d --parallel --target test_simd_variants test_pfdsp; done
+        cmake --build build_cxx_v3flags --parallel --target test_pfdsp
+        build_v3flags/tests/test_simd_variants --expect-count=1
+        build_v3flags/tests/test_pfdsp --expect-count=2 --expect-default=x86-64-v3
+        build_cxx_v3flags/tests/test_pfdsp --expect-count=1 --expect-default=x86-64-v3
+        build_avx/tests/test_simd_variants --expect-count=2 --expect-default-f32=SSE1/x86_64_v3 --expect-default-f64=AVX/x86_64_v3
+        build_avx/tests/test_pfdsp --expect-count=2 --expect-default=x86-64-v3
+    - name: a variant whose flags enable more than it requires never runs
+      run: |
+        # tables with x86_64_v3 broken on purpose, on a CPU that runs
+        # x86-64-v3: compiling it warns, and the dispatcher must refuse the
+        # variant (src/pffft_dispatch_impl.h)
+        gate() {  # <name> <variant expected for float> <for double> <sed -E edit of the table> <CMAKE_C_FLAGS>
+          sed -E "$4" src/variants/x86_64.cmake > "$1.cmake"
+          cmp -s "$1.cmake" src/variants/x86_64.cmake && { echo "::error::$1: the table was not edited"; exit 1; }
+          cmake -S . -B "$1" -DCMAKE_BUILD_TYPE=$BUILD_TYPE $NO_BENCH_FFTS $TESTS_ONLY \
+            "-DPFFFT_SIMD_VARIANTS_FILE:FILEPATH=$1.cmake" "-DCMAKE_C_FLAGS=$5" > "$1.log"
+          cmake --build "$1" --parallel --target test_simd_variants 2>&1 | tee "$1.build.log"
+          grep -q "beyond its requirements" "$1.build.log" || { echo "::error::$1: no warning"; exit 1; }
+          qemu-x86_64 -cpu Haswell-noTSX "$1/tests/test_simd_variants" --expect-count=2 \
+            --expect-default-f32="$2" --expect-default-f64="$3" || { echo "::error::$1: wrong variant"; exit 1; }
+        }
+        BASE="-march=x86-64 -mtune=generic"
+        # it requires x86-64-v2 only, its flags enable x86-64-v3
+        gate gate_req SSE1 SSE2 's/^(pffft_variant\(x86_64_v3 +f32,f64 +)PF_X86_V3/\1PF_X86_V2/' "$BASE"
+        # its flags enable GFNI, which pffft does not detect; and the same
+        # with a baseline that has GFNI too, where it runs
+        GFNI='s/"-march=x86-64-v3"/"-march=x86-64-v3 -mgfni"/'
+        gate gate_gfni SSE1 SSE2 "$GFNI" "$BASE"
+        gate gate_gfni_base SSE1/x86_64_v3 AVX/x86_64_v3 "$GFNI" "$BASE -mgfni"
+    - name: a variant of one precision
+      run: |
+        # x86_64_v3 for float only: double has its baseline alone
+        sed -E 's/^(pffft_variant\(x86_64_v3 +)f32,f64/\1f32/' src/variants/x86_64.cmake > f32only.cmake
+        cmp -s f32only.cmake src/variants/x86_64.cmake && { echo "::error::the table was not edited"; exit 1; }
+        cmake -S . -B build_f32only -DCMAKE_BUILD_TYPE=$BUILD_TYPE $NO_BENCH_FFTS $TESTS_ONLY \
+          -DPFFFT_SIMD_VARIANTS_FILE:FILEPATH=f32only.cmake "-DCMAKE_C_FLAGS=-march=x86-64 -mtune=generic" | tee f32only.log
+        grep -qF "float: SSE1 + x86_64_v3, double: SSE2 (" f32only.log || { echo "::error::wrong configure report"; exit 1; }
+        cmake --build build_f32only --parallel
+        qemu-x86_64 -cpu Haswell-noTSX build_f32only/tests/test_simd_variants --expect-count-f32=2 --expect-count-f64=1 \
+          --expect-default-f32=SSE1/x86_64_v3 --expect-default-f64=SSE2
+        (cd build_f32only && ctest --output-on-failure -R "variant|accuracy|cpp")
+    - name: a variant without sources is refused
+      run: |
+        echo 'pffft_variant(v5 f32,f64 PF_X86_V3 "-march=x86-64-v3" "/arch:AVX2")' > v5.cmake
+        if cmake -S . -B build_v5 -DCMAKE_BUILD_TYPE=$BUILD_TYPE $NO_BENCH_FFTS $TESTS_ONLY \
+             -DPFFFT_SIMD_VARIANTS_FILE:FILEPATH=v5.cmake > v5.log 2>&1; then
+          echo "::error::configure should have failed"; exit 1
+        fi
+        tr -s ' \n' ' ' < v5.log | grep -qF "has no source src/variants/v5_f32.c" || { cat v5.log; echo "::error::expected 'has no source'"; exit 1; }
+
+  # Debug builds, with the assertions on (every other job builds Release):
+  # among them the alignment of every buffer the transforms take. The test of
+  # buffers aligned to 16 bytes skips itself there, as the assertions check
+  # the 32 bytes documented for double.
+  build_debug:
+    name: Debug (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: x86-64 dispatch, os: ubuntu-26.04 }
+          - { name: arm64, os: macos-26 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - uses: actions/checkout@v7
+    - name: configure, build and test
+      run: |
+        BASE=""
+        if echo | cc -dM -E - | grep -q "__AVX2__"; then BASE="-march=x86-64 -mtune=generic"; fi
+        cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug $NO_BENCH_FFTS "-DCMAKE_C_FLAGS=$BASE" "-DCMAKE_CXX_FLAGS=$BASE" | tee configure.log
+        if [ "$(uname -m)" = x86_64 ]; then
+          grep -qF "Runtime SIMD dispatch for PFFFT: float: SSE1 + x86_64_v3, double: SSE2 + x86_64_v3" configure.log \
+            || { echo "::error::the build does not dispatch"; exit 1; }
+          grep -qF "Runtime SIMD dispatch for PFDSP: x86-64 + x86-64-v3 (mixer, carrier" configure.log \
+            || { echo "::error::pfdsp does not dispatch"; exit 1; }
+        fi
+        cmake --build build --parallel
+        ctest --test-dir build --output-on-failure | tee ctest.log
+        grep -q "100% tests passed" ctest.log || { echo "::error::tests failed"; exit 1; }
+        if grep -E "\(Skipped\)|Not Run" ctest.log | grep -v "test_pffft_align16"; then echo "::error::tests skipped"; exit 1; fi
+
   build_unix:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -550,3 +1111,18 @@ jobs:
       run: cmake --build build_mgw64
     - name: test
       run: ctest --test-dir build_mgw64 --output-on-failure
+    - name: dispatch at run time (x86-64-v3 on this CPU)
+      run: |
+        set -o pipefail
+        CC=gcc cmake -S . -B build_disp -DMINGW=ON -DCMAKE_BUILD_TYPE=$BUILD_TYPE $NO_BENCH_FFTS | tee configure.log
+        grep -qF "Runtime SIMD dispatch for PFFFT: float: SSE1 + x86_64_v3, double: SSE2 + x86_64_v3" configure.log \
+          || { echo "::error::the build does not dispatch"; exit 1; }
+        grep -qF "Runtime SIMD dispatch for PFDSP: x86-64 + x86-64-v3 (mixer, carrier" configure.log \
+          || { echo "::error::pfdsp does not dispatch"; exit 1; }
+        cmake --build build_disp
+        ctest --test-dir build_disp --output-on-failure | tee ctest.log
+        if grep -qE "\(Skipped\)|Not Run" ctest.log; then echo "::error::tests skipped on a CPU with AVX2"; exit 1; fi
+        grep -q "100% tests passed" ctest.log || { echo "::error::tests failed"; exit 1; }
+        grep -qE "check_pfdsp_variant_comdat \.+ +Passed" ctest.log || { echo "::error::the COMDAT check did not pass"; exit 1; }
+        build_disp/tests/test_simd_variants --expect-count=2 --expect-default-f32=SSE1/x86_64_v3 --expect-default-f64=AVX/x86_64_v3
+        build_disp/tests/test_pfdsp --expect-count=2 --expect-default=x86-64-v3

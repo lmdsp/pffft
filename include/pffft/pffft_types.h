@@ -79,6 +79,22 @@ extern "C" {
        that changes the results (in the last bits): all others choose
        between ways that give the same bits. */
     size_t radix6_max;
+    /* the SIMD variant the setup runs: 0 the best this CPU runs (what
+       pffft_default_tuning() gives), k >= 1 the k-th variant built in
+       (pffft_variant_name()) */
+    int variant;
+    /* unused, 0: makes the struct a multiple of 8 bytes on 32-bit targets
+       too, as it is on 64-bit ones */
+    int reserved;
+    /* the passes of a real transform over arrays of this size or more
+       store each output stream in whole 64-byte cache lines at a time,
+       where they would otherwise fill a line over several steps between
+       stores to other streams: cores that read a line from memory before
+       they write part of it (write-allocate) then skip that read. Without
+       effect in builds without SIMD (SIMD_SZ 1) */
+    size_t whole_lines_min_real;
+    /* the same for complex transforms */
+    size_t whole_lines_min_complex;
   } pffft_tuning_t;
 
   /* simple helper to determine next power of 2

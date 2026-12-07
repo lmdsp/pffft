@@ -27,25 +27,39 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
-
+#ifdef PFDSP_DISPATCH
+#include "pfdsp_dispatch_names.h" /* a copy of a build that dispatches at run time */
+#endif
 /* include own header first, to see missing includes */
 #include "pf_mixer.h"
-#include "fmv.h"
 
 #include <math.h>
 #include <stdlib.h>
 #include <assert.h>
 
-//they dropped M_PI in C99, so we define it:
-#define PI ((float)3.14159265358979323846)
+//they dropped M_PI in C99, so we define it, in double, where whole turns
+//are taken off a phase (the float PI is off by 8.7e-8, which grows with
+//every turn), and in float:
+#define PI_D 3.14159265358979323846
+#define PI ((float)PI_D)
 
 //apply to pointers:
 #define iof(complexf_input_p,i) (*(((float*)complexf_input_p)+2*(i)))
 #define qof(complexf_input_p,i) (*(((float*)complexf_input_p)+2*(i)+1))
 
-#define USE_ALIGNED_ADDRESSES  0
-
-
+/* The phase p + n*w brought into [-pi, pi], for the next call of a mixer
+   that returns it. In double: n*w is many turns for a long block, and in
+   float its rounding, and that of subtracting a float 2*pi turn by turn,
+   left the phase off by up to about 0.016 after 2048 samples. The turns
+   taken off are of 2*PI_D, not 2*PI: with the float PI, 1.8e-4 after
+   2048 samples near rate 0.5. rint() is one instruction on arm64 and with
+   SSE4.1; at the x86-64 baseline gcc inlines it, Clang calls the C
+   library's. */
+static float next_phase(float p, int n, float w)
+{
+    double a = (double)p + (double)n * (double)w;
+    return (float)(a - rint(a * (1.0 / (2 * PI_D))) * (2 * PI_D));
+}
 
 /*
   _____   _____ _____      __                  _   _
@@ -64,84 +78,115 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #elif defined(_MSC_VER)
 #  define ALWAYS_INLINE(return_type) __forceinline return_type
 #  define RESTRICT __restrict
-#endif
-
-
-#include "simd/pf_fma_x86.h" /* PFFFT_X86_HAVE_SSE, PFFFT_X86_HAVE_FMA */
-
-#ifndef PFFFT_SIMD_DISABLE
-#if defined(PFFFT_X86_HAVE_SSE)
-  #include <xmmintrin.h>
-  #define HAVE_SSE_INTRINSICS 1
-  
-#elif defined(__ARM_NEON)
-  #include "sse2neon.h"
-  #define HAVE_SSE_INTRINSICS 1
-
-#endif
-#endif
-
-#ifdef HAVE_SSE_INTRINSICS
-
-typedef __m128 v4sf;
-#  define SIMD_SZ 4
-
-typedef union v4_union {
-  __m128  v;
-  float f[4];
-} v4_union;
-
-#define VMUL(a,b)                 _mm_mul_ps(a,b)
-#define VDIV(a,b)                 _mm_div_ps(a,b)
-#define VADD(a,b)                 _mm_add_ps(a,b)
-#define VSUB(a,b)                 _mm_sub_ps(a,b)
-/* Fused multiply-add, where the target guarantees a real FMA instruction.
-   On x86 see simd/pf_fma_x86.h for why the test is not just __FMA__.
-   On AArch64 the _mm_* names above come from sse2neon.h, whose _mm_fmadd_ps
-   maps onto vfmaq_f32; it has no _mm_fnmadd_ps, so VMSUB stays portable there.
-   Everything else falls back to a separate multiply and add, exactly what
-   these call sites spelled out before. */
-#ifdef PFFFT_X86_HAVE_FMA
-#  include <immintrin.h>
-#  define VMADD(a,b,c)            _mm_fmadd_ps(a,b,c)
-#  define VMSUB(a,b,c)            _mm_fnmadd_ps(a,b,c)
-#elif defined(__aarch64__) || defined(__arm64__)
-#  define VMADD(a,b,c)            _mm_fmadd_ps(a,b,c)
-#  define VMSUB(a,b,c)            _mm_sub_ps(c, _mm_mul_ps(a,b))
 #else
-#  define VMADD(a,b,c)            _mm_add_ps(_mm_mul_ps(a,b), c)
-#  define VMSUB(a,b,c)            _mm_sub_ps(c, _mm_mul_ps(a,b))
+#  define ALWAYS_INLINE(return_type) inline return_type
+#  define RESTRICT
 #endif
-#define LD_PS1(s)                 _mm_set1_ps(s)
-#define VLOAD_UNALIGNED(ptr)      _mm_loadu_ps((const float *)(ptr))
-#define VLOAD_ALIGNED(ptr)        _mm_load_ps((const float *)(ptr))
-#define VSTORE_UNALIGNED(ptr, v)  _mm_storeu_ps((float*)(ptr), v)
-#define VSTORE_ALIGNED(ptr, v)    _mm_store_ps((float*)(ptr), v)
-#define INTERLEAVE2(in1, in2, out1, out2) { __m128 tmp__ = _mm_unpacklo_ps(in1, in2); out2 = _mm_unpackhi_ps(in1, in2); out1 = tmp__; }
-#define UNINTERLEAVE2(in1, in2, out1, out2) { __m128 tmp__ = _mm_shuffle_ps(in1, in2, _MM_SHUFFLE(2,0,2,0)); out2 = _mm_shuffle_ps(in1, in2, _MM_SHUFFLE(3,1,3,1)); out1 = tmp__; }
 
-#if USE_ALIGNED_ADDRESSES
-  #define VLOAD(ptr)              _mm_load_ps((const float *)(ptr))
-  #define VSTORE(ptr, v)          _mm_store_ps((float*)(ptr), v)
+
+/* Clang for 32-bit Arm with NEON, without VFPv4's fused multiply-add:
+   gen_recursive_osc_c stores with NEON's interleaving store (see there).
+   With FMA, Clang would then keep the phasors in vector registers, where it
+   does not fuse, while shift_recursive_osc_cc fuses: their results would
+   no longer agree bit for bit. */
+#if defined(__clang__) && defined(__arm__) && !defined(__aarch64__) && defined(__ARM_NEON) && \
+    !defined(__ARM_FEATURE_FMA) && !defined(PFFFT_SIMD_DISABLE)
+#  define PF_MIXER_NEON_VST2 1
+#  include <arm_neon.h>
+#endif
+
+/* GCC for 32-bit Arm with NEON, which has 32 double registers (D32): the
+   recursive oscillators' loops spill more (about 150 instructions instead
+   of 127 in shift_recursive_osc_cc), 23-33% slower on a Cortex-A7 and an
+   A55 than with 16 (VFPv3-D16, Debian's and Ubuntu's armhf baseline). Their
+   scalar code needs no NEON: compiled for the 16-register FPU (with VFPv4's
+   fused multiply-add where the build has it), the same arithmetic. */
+#if defined(__GNUC__) && !defined(__clang__) && defined(__arm__) && !defined(__aarch64__) && \
+    defined(__ARM_NEON)
+#  if defined(__ARM_FEATURE_FMA)
+#    define PF_MIXER_FPU_D16 __attribute__((target("fpu=vfpv4-d16")))
+#  else
+#    define PF_MIXER_FPU_D16 __attribute__((target("fpu=vfpv3-d16")))
+#  endif
 #else
-  #define VLOAD(ptr)              _mm_loadu_ps((const float *)(ptr))
-  #define VSTORE(ptr, v)          _mm_storeu_ps((float*)(ptr), v)
+#  define PF_MIXER_FPU_D16
 #endif
 
+/* GCC for 32-bit Arm with NEON: its straight-line (SLP) vectoriser turns
+   the eight scalar stores per iteration of shift_addfast_inp_c into two
+   128-bit stores by writing the results to the stack one float at a time
+   and reading them back as vectors, which made it 14% slower than the
+   scalar code on a Cortex-A7. Without the SLP vectoriser it stores them as
+   the scalar code does. */
+#if defined(__GNUC__) && !defined(__clang__) && defined(__arm__) && !defined(__aarch64__) && \
+    defined(__ARM_NEON)
+#  define PF_MIXER_NO_SLP __attribute__((optimize("no-tree-slp-vectorize")))
+#else
+#  define PF_MIXER_NO_SLP
+#endif
+
+/* The SIMD macros of pffft (simd/pf_float.h), for the _sse_ mixers. Their
+   data have 4 lanes (PF_SHIFT_LIMITED_SIMD_SZ,
+   PF_SHIFT_RECURSIVE_SIMD_SSE_SZ), as every SIMD backend of pffft has; and
+   where there is none (PFFFT_SIMD_DISABLE, or no backend for the target),
+   the four-lane scalar code, which pffft takes only with
+   PFFFT_SCALVEC_ENABLED and the mixers always. */
+#ifndef PFFFT_SCALVEC_ENABLED
+#  define PFFFT_SCALVEC_ENABLED 1
+#endif
+#include "simd/pf_float.h"
+#if SIMD_SZ != 4
+#  error "pf_mixer.cpp needs SIMD vectors of 4 floats (simd/pf_float.h)"
+#endif
+
+/* GCC with the four-lane scalar code: the _sse_ loops without contraction.
+   With it, GCC (13 to 15 for x86-64-v3, 15 for arm64, 14 for Cortex-M55
+   without PFFFT_USE_HELIUM) fused the multiply-adds of the lanes that its
+   straight-line (SLP) vectoriser had grouped differently in different
+   copies of the same update (at x86-64-v3: the phasor a call carries on and
+   the one it stores for the next call), so two calls differed from one in
+   their last bits. Unfused, the copies round alike, where floats are
+   computed in float (not with x87's excess precision). Clang contracts
+   only within an expression by default. Contracting across statements
+   (Clang 21 with -ffp-contract=fast, icx by default) still gave two calls
+   the bits of one where the loops were compiled apart from their callers,
+   but not, with Clang 21 for arm64 and icx for x86-64-v3, where they were
+   inlined into a caller in the same translation unit. icc and nvc++
+   define __GNUC__ but warn on the attribute. */
+#if defined(PFFFT_SIMD_DISABLE) && defined(__GNUC__) && !defined(__clang__) && \
+    !defined(__INTEL_COMPILER) && !defined(__NVCOMPILER)
+#  define PF_MIXER_SSE_NO_CONTRACT __attribute__((optimize("fp-contract=off")))
+#else
+#  define PF_MIXER_SSE_NO_CONTRACT
+#endif
+
+/* unaligned, as the callers' buffers and the states in the data structures
+   can be. The four-lane scalar code's vector is a struct of four floats,
+   and C++ does not allow reading or writing floats (the states' arrays,
+   the callers' complexf) through a pointer to it: with a caller in the
+   same translation unit that keeps a state on its stack, GCC 12 to 15
+   gave wrong results (GCC 15 removed the caller's initialisation of the
+   state as a dead store). The lanes are loaded and stored one float at a
+   time. */
+#if defined(PFFFT_SIMD_DISABLE)
+static ALWAYS_INLINE(v4sf) pf_mixer_vload(const float *p) {
+  v4sf v = { p[0], p[1], p[2], p[3] };
+  return v;
+}
+static ALWAYS_INLINE(void) pf_mixer_vstore(float *p, v4sf v) {
+  p[0] = v.a; p[1] = v.b; p[2] = v.c; p[3] = v.d;
+}
+#  define VLOAD(ptr)                pf_mixer_vload(ptr)
+#  define VSTORE(ptr, v)            pf_mixer_vstore(ptr, v)
+#else
+#  define VLOAD(ptr)                VLOAD_UNALIGNED(ptr)
+#  define VSTORE(ptr, v)            VSTORE_UNALIGNED(ptr, v)
+#endif
 
 int have_sse_shift_mixer_impl()
 {
     return 1;
 }
-
-#else
-
-int have_sse_shift_mixer_impl()
-{
-    return 0;
-}
-
-#endif
 
 
 /*********************************************************************/
@@ -150,7 +195,6 @@ int have_sse_shift_mixer_impl()
 /*** ALGO A ***/
 /**************/
 
-PF_TARGET_CLONES
 float shift_math_cc(const complexf *input, complexf* output, int input_size, float rate, float starting_phase)
 {
     rate*=2;
@@ -198,20 +242,26 @@ void shift_table_deinit(shift_table_data_t table_data)
 }
 
 
-PF_TARGET_CLONES
 float shift_table_cc(complexf* input, complexf* output, int input_size, float rate, shift_table_data_t table_data, float starting_phase)
 {
     rate*=2;
     //Shifts the complex spectrum. Basically a complex mixer. This version uses a pre-built sine table.
-    float phase=starting_phase;
+    //the quadrant and index below need a phase in [0, 2*PI], as the loop
+    //keeps it: whole turns off the starting phase, in double, which is exact
+    //enough and quick for a large one
+    float phase=(float)(starting_phase-floor(starting_phase/(2*PI_D))*(2*PI_D));
     float phase_increment=rate*PI;
     float cosval, sinval;
     for(int i=0;i<input_size; i++) //@shift_math_cc
     {
         int sin_index, cos_index, temp_index, sin_sign, cos_sign;
-        int quadrant=(int)(phase/(PI/2.0f)); //between 0 and 3
+        //between 0 and 3; 4 at exactly 2*PI, where index 0 gives sin 0, cos 1
+        int quadrant=(int)(phase/(PI/2.0f));
         float vphase=phase-quadrant*(PI/2.0f);
-        sin_index=(int)(vphase/(PI/2.0f))*table_data.table_size;
+        sin_index=(int)(vphase/(PI/2.0f)*table_data.table_size);
+        //rounding at the edge of a quadrant can take vphase just outside [0, PI/2)
+        if(sin_index<0) sin_index=0;
+        if(sin_index>=table_data.table_size) sin_index=table_data.table_size-1;
         cos_index=table_data.table_size-1-sin_index;
         if(quadrant&1) //in quadrant 1 and 3
         {
@@ -260,7 +310,6 @@ shift_addfast_data_t shift_addfast_init(float rate)
     iof(output,4*i+j)=(cos_vals_ ## j)*iof(input,4*i+j)-(sin_vals_ ## j)*qof(input,4*i+j); \
     qof(output,4*i+j)=(sin_vals_ ## j)*iof(input,4*i+j)+(cos_vals_ ## j)*qof(input,4*i+j);
 
-PF_TARGET_CLONES
 float shift_addfast_cc(complexf *input, complexf* output, int input_size, shift_addfast_data_t* d, float starting_phase)
 {
     //input_size should be multiple of 4
@@ -285,10 +334,7 @@ float shift_addfast_cc(complexf *input, complexf* output, int input_size, shift_
         cos_start = cos_vals_3;
         sin_start = sin_vals_3;
     }
-    starting_phase+=input_size*d->phase_increment;
-    while(starting_phase>PI) starting_phase-=2*PI;
-    while(starting_phase<-PI) starting_phase+=2*PI;
-    return starting_phase;
+    return next_phase(starting_phase, input_size, d->phase_increment);
 }
 
 #undef SADF_L2
@@ -300,8 +346,7 @@ float shift_addfast_cc(complexf *input, complexf* output, int input_size, shift_
     iof(in_out,4*i+j)=(cos_vals_ ## j)*tmp_inp_cos - (sin_vals_ ## j)*tmp_inp_sin; \
     qof(in_out,4*i+j)=(sin_vals_ ## j)*tmp_inp_cos + (cos_vals_ ## j)*tmp_inp_sin;
 
-PF_TARGET_CLONES
-float shift_addfast_inp_c(complexf *in_out, int N_cplx, shift_addfast_data_t* d, float starting_phase)
+PF_MIXER_NO_SLP float shift_addfast_inp_c(complexf *in_out, int N_cplx, shift_addfast_data_t* d, float starting_phase)
 {
     //input_size should be multiple of 4
     //fprintf(stderr, "shift_addfast_cc: input_size = %d\n", input_size);
@@ -326,10 +371,7 @@ float shift_addfast_inp_c(complexf *in_out, int N_cplx, shift_addfast_data_t* d,
         cos_start = cos_vals_3;
         sin_start = sin_vals_3;
     }
-    starting_phase+=N_cplx*d->phase_increment;
-    while(starting_phase>PI) starting_phase-=2*PI;
-    while(starting_phase<-PI) starting_phase+=2*PI;
-    return starting_phase;
+    return next_phase(starting_phase, N_cplx, d->phase_increment);
 }
 
 #undef SADF_L1
@@ -371,7 +413,6 @@ void shift_unroll_deinit(shift_unroll_data_t* d)
     d->dcos = NULL;
 }
 
-PF_TARGET_CLONES
 float shift_unroll_cc(complexf *input, complexf* output, int input_size, shift_unroll_data_t* d, float starting_phase)
 {
     //input_size should be multiple of 4
@@ -387,13 +428,9 @@ float shift_unroll_cc(complexf *input, complexf* output, int input_size, shift_u
         cos_val = cos_start * d->dcos[i] - sin_start * d->dsin[i];
         sin_val = sin_start * d->dcos[i] + cos_start * d->dsin[i];
     }
-    starting_phase+=input_size*d->phase_increment;
-    while(starting_phase>PI) starting_phase-=2*PI;
-    while(starting_phase<-PI) starting_phase+=2*PI;
-    return starting_phase;
+    return next_phase(starting_phase, input_size, d->phase_increment);
 }
 
-PF_TARGET_CLONES
 float shift_unroll_inp_c(complexf* in_out, int size, shift_unroll_data_t* d, float starting_phase)
 {
     float cos_start = cosf(starting_phase);
@@ -409,10 +446,7 @@ float shift_unroll_inp_c(complexf* in_out, int size, shift_unroll_data_t* d, flo
         cos_val = cos_start * d->dcos[i] - sin_start * d->dsin[i];
         sin_val = sin_start * d->dcos[i] + cos_start * d->dsin[i];
     }
-    starting_phase += size * d->phase_increment;
-    while(starting_phase>PI) starting_phase-=2*PI;
-    while(starting_phase<-PI) starting_phase+=2*PI;
-    return starting_phase;
+    return next_phase(starting_phase, size, d->phase_increment);
 }
 
 
@@ -440,7 +474,6 @@ shift_limited_unroll_data_t shift_limited_unroll_init(float rate)
     return output;
 }
 
-PF_TARGET_CLONES
 void shift_limited_unroll_cc(const complexf *input, complexf* output, int size, shift_limited_unroll_data_t* d)
 {
     float cos_start = d->complex_phase.i;
@@ -475,7 +508,6 @@ void shift_limited_unroll_cc(const complexf *input, complexf* output, int size, 
     d->complex_phase.q = sin_val;
 }
 
-PF_TARGET_CLONES
 void shift_limited_unroll_inp_c(complexf* in_out, int N_cplx, shift_limited_unroll_data_t* d)
 {
     float inp_i[PF_SHIFT_LIMITED_SIMD_SZ];
@@ -511,16 +543,14 @@ void shift_limited_unroll_inp_c(complexf* in_out, int N_cplx, shift_limited_unro
         cos_start = cos_val;
         sin_start = sin_val;
 
-        in_out += PF_SHIFT_LIMITED_UNROLL_SIZE;
-        N_cplx -= PF_SHIFT_LIMITED_UNROLL_SIZE;
+        in_out += N;
+        N_cplx -= N;
     }
     // "phase_state := starts"
     d->complex_phase.i = cos_start;
     d->complex_phase.q = sin_start;
 }
 
-
-#ifdef HAVE_SSE_INTRINSICS
 
 /*********************************************************************/
 
@@ -569,39 +599,38 @@ shift_limited_unroll_A_sse_data_t shift_limited_unroll_A_sse_init(float relative
 }
 
 
-PF_TARGET_CLONES
-void shift_limited_unroll_A_sse_inp_c(complexf* in_out, int N_cplx, shift_limited_unroll_A_sse_data_t* d)
+PF_MIXER_SSE_NO_CONTRACT void shift_limited_unroll_A_sse_inp_c(complexf* in_out, int N_cplx, shift_limited_unroll_A_sse_data_t* d)
 {
     // "vals := starts := phase_state"
-    __m128 cos_starts = VLOAD( &d->phase_state_i[0] );
-    __m128 sin_starts = VLOAD( &d->phase_state_q[0] );
-    __m128 cos_vals = cos_starts;
-    __m128 sin_vals = sin_starts;
-    __m128 inp_re, inp_im;
-    __m128 product_re, product_im;
-    __m128 interl_prod_a, interl_prod_b;
-    __m128 * RESTRICT p_trig_cos_tab;
-    __m128 * RESTRICT p_trig_sin_tab;
-    __m128 * RESTRICT u = (__m128*)in_out;
+    v4sf cos_starts = VLOAD( &d->phase_state_i[0] );
+    v4sf sin_starts = VLOAD( &d->phase_state_q[0] );
+    v4sf cos_vals = cos_starts;
+    v4sf sin_vals = sin_starts;
+    v4sf inp_re, inp_im;
+    v4sf product_re, product_im;
+    v4sf interl_prod_a, interl_prod_b;
+    float * RESTRICT p_trig_cos_tab;
+    float * RESTRICT p_trig_sin_tab;
+    float * RESTRICT u = (float*)in_out;
 
     while (N_cplx)
     {
         const int NB = (N_cplx >= PF_SHIFT_LIMITED_UNROLL_SIZE) ? PF_SHIFT_LIMITED_UNROLL_SIZE : N_cplx;
         int B = NB;
-        p_trig_cos_tab = (__m128*)( &d->dcos[0] );
-        p_trig_sin_tab = (__m128*)( &d->dsin[0] );
+        p_trig_cos_tab = &d->dcos[0];
+        p_trig_sin_tab = &d->dsin[0];
         while (B)
         {
             // complex multiplication of 4 complex values from/to in_out[]
             // ==  u[0..3] *= (cos_val[0..3] + i * sin_val[0..3]):
             // "out[] = inp[] * vals"
-            UNINTERLEAVE2(VLOAD(u), VLOAD(u+1), inp_re, inp_im);  /* inp_re = all reals; inp_im = all imags */
+            UNINTERLEAVE2(VLOAD(u), VLOAD(u+4), inp_re, inp_im);  /* inp_re = all reals; inp_im = all imags */
             product_re = VMSUB( inp_im, sin_vals, VMUL(inp_re, cos_vals) );
             product_im = VMADD( inp_im, cos_vals, VMUL(inp_re, sin_vals) );
             INTERLEAVE2( product_re, product_im, interl_prod_a, interl_prod_b);
             VSTORE(u, interl_prod_a);
-            VSTORE(u+1, interl_prod_b);
-            u += 2;
+            VSTORE(u+4, interl_prod_b);
+            u += 8;
             // calculate complex phasor for next iteration
             // cos_val = cos_start * d->dcos[PF_SHIFT_LIMITED_SIMD_SZ*i+j] - sin_start * d->dsin[PF_SHIFT_LIMITED_SIMD_SZ*i+j];
             // sin_val = sin_start * d->dcos[PF_SHIFT_LIMITED_SIMD_SZ*i+j] + cos_start * d->dsin[PF_SHIFT_LIMITED_SIMD_SZ*i+j];
@@ -611,8 +640,8 @@ void shift_limited_unroll_A_sse_inp_c(complexf* in_out, int N_cplx, shift_limite
             inp_im = VLOAD(p_trig_sin_tab);
             cos_vals = VMSUB( inp_im, sin_starts, VMUL(inp_re, cos_starts) );
             sin_vals = VMADD( inp_im, cos_starts, VMUL(inp_re, sin_starts) );
-            ++p_trig_cos_tab;
-            ++p_trig_sin_tab;
+            p_trig_cos_tab += 4;
+            p_trig_sin_tab += 4;
             B -= 4;
         }
         N_cplx -= NB;
@@ -629,7 +658,7 @@ void shift_limited_unroll_A_sse_inp_c(complexf* in_out, int N_cplx, shift_limite
 #else
         // spectrally comparable to shift_match_cc() with PF_SHIFT_LIMITED_UNROLL_SIZE = 64 - but slower!
         // spectrally comparable to shift_match_cc() with PF_SHIFT_LIMITED_UNROLL_SIZE = 128 - fast again
-        product_im = _mm_sqrt_ps(product_re);
+        product_im = VSQRT(product_re);
         cos_starts = cos_vals = VDIV(cos_vals, product_im);
         sin_starts = sin_vals = VDIV(sin_vals, product_im);
 #endif
@@ -684,37 +713,36 @@ shift_limited_unroll_B_sse_data_t shift_limited_unroll_B_sse_init(float relative
 }
 
 
-PF_TARGET_CLONES
-void shift_limited_unroll_B_sse_inp_c(complexf* in_out, int N_cplx, shift_limited_unroll_B_sse_data_t* d)
+PF_MIXER_SSE_NO_CONTRACT void shift_limited_unroll_B_sse_inp_c(complexf* in_out, int N_cplx, shift_limited_unroll_B_sse_data_t* d)
 {
     // "vals := starts := phase_state"
-    __m128 cos_starts = VLOAD( &d->phase_state_i[0] );
-    __m128 sin_starts = VLOAD( &d->phase_state_q[0] );
-    __m128 cos_vals = cos_starts;
-    __m128 sin_vals = sin_starts;
-    __m128 inp_re, inp_im;
-    __m128 product_re, product_im;
-    __m128 interl_prod_a, interl_prod_b;
-    __m128 * RESTRICT p_trig_tab;
-    __m128 * RESTRICT u = (__m128*)in_out;
+    v4sf cos_starts = VLOAD( &d->phase_state_i[0] );
+    v4sf sin_starts = VLOAD( &d->phase_state_q[0] );
+    v4sf cos_vals = cos_starts;
+    v4sf sin_vals = sin_starts;
+    v4sf inp_re, inp_im;
+    v4sf product_re, product_im;
+    v4sf interl_prod_a, interl_prod_b;
+    float * RESTRICT p_trig_tab;
+    float * RESTRICT u = (float*)in_out;
 
     while (N_cplx)
     {
         const int NB = (N_cplx >= PF_SHIFT_LIMITED_UNROLL_SIZE) ? PF_SHIFT_LIMITED_UNROLL_SIZE : N_cplx;
         int B = NB;
-        p_trig_tab = (__m128*)( &d->dtrig[0] );
+        p_trig_tab = &d->dtrig[0];
         while (B)
         {
             // complex multiplication of 4 complex values from/to in_out[]
             // ==  u[0..3] *= (cos_val[0..3] + i * sin_val[0..3]):
             // "out[] = inp[] * vals"
-            UNINTERLEAVE2(VLOAD(u), VLOAD(u+1), inp_re, inp_im);  /* inp_re = all reals; inp_im = all imags */
+            UNINTERLEAVE2(VLOAD(u), VLOAD(u+4), inp_re, inp_im);  /* inp_re = all reals; inp_im = all imags */
             product_re = VMSUB( inp_im, sin_vals, VMUL(inp_re, cos_vals) );
             product_im = VMADD( inp_im, cos_vals, VMUL(inp_re, sin_vals) );
             INTERLEAVE2( product_re, product_im, interl_prod_a, interl_prod_b);
             VSTORE(u, interl_prod_a);
-            VSTORE(u+1, interl_prod_b);
-            u += 2;
+            VSTORE(u+4, interl_prod_b);
+            u += 8;
             // calculate complex phasor for next iteration
             // cos_val = cos_start * d->dcos[PF_SHIFT_LIMITED_SIMD_SZ*i+j] - sin_start * d->dsin[PF_SHIFT_LIMITED_SIMD_SZ*i+j];
             // sin_val = sin_start * d->dcos[PF_SHIFT_LIMITED_SIMD_SZ*i+j] + cos_start * d->dsin[PF_SHIFT_LIMITED_SIMD_SZ*i+j];
@@ -724,7 +752,7 @@ void shift_limited_unroll_B_sse_inp_c(complexf* in_out, int N_cplx, shift_limite
             UNINTERLEAVE2(product_re, product_re, inp_re, inp_im);  /* inp_re = all reals; inp_im = all imags */
             cos_vals = VMSUB( inp_im, sin_starts, VMUL(inp_re, cos_starts) );
             sin_vals = VMADD( inp_im, cos_starts, VMUL(inp_re, sin_starts) );
-            ++p_trig_tab;
+            p_trig_tab += 4;
             B -= 4;
         }
         N_cplx -= NB;
@@ -741,7 +769,7 @@ void shift_limited_unroll_B_sse_inp_c(complexf* in_out, int N_cplx, shift_limite
 #else
         // spectrally comparable to shift_match_cc() with PF_SHIFT_LIMITED_UNROLL_SIZE = 64 - but slower!
         // spectrally comparable to shift_match_cc() with PF_SHIFT_LIMITED_UNROLL_SIZE = 128 - fast again
-        product_im = _mm_sqrt_ps(product_re);
+        product_im = VSQRT(product_re);
         cos_starts = cos_vals = VDIV(cos_vals, product_im);
         sin_starts = sin_vals = VDIV(sin_vals, product_im);
 #endif
@@ -800,47 +828,46 @@ shift_limited_unroll_C_sse_data_t shift_limited_unroll_C_sse_init(float relative
 }
 
 
-PF_TARGET_CLONES
-void shift_limited_unroll_C_sse_inp_c(complexf* in_out, int N_cplx, shift_limited_unroll_C_sse_data_t* d)
+PF_MIXER_SSE_NO_CONTRACT void shift_limited_unroll_C_sse_inp_c(complexf* in_out, int N_cplx, shift_limited_unroll_C_sse_data_t* d)
 {
     // "vals := starts := phase_state"
-    __m128 cos_starts = VLOAD( &d->phase_state_i[0] );
-    __m128 sin_starts = VLOAD( &d->phase_state_q[0] );
-    __m128 cos_vals = cos_starts;
-    __m128 sin_vals = sin_starts;
-    __m128 inp_re, inp_im;
-    __m128 product_re, product_im;
-    __m128 interl_prod_a, interl_prod_b;
-    __m128 * RESTRICT p_trig_tab;
-    __m128 * RESTRICT u = (__m128*)in_out;
+    v4sf cos_starts = VLOAD( &d->phase_state_i[0] );
+    v4sf sin_starts = VLOAD( &d->phase_state_q[0] );
+    v4sf cos_vals = cos_starts;
+    v4sf sin_vals = sin_starts;
+    v4sf inp_re, inp_im;
+    v4sf product_re, product_im;
+    v4sf interl_prod_a, interl_prod_b;
+    float * RESTRICT p_trig_tab;
+    float * RESTRICT u = (float*)in_out;
 
     while (N_cplx)
     {
         const int NB = (N_cplx >= PF_SHIFT_LIMITED_UNROLL_SIZE) ? PF_SHIFT_LIMITED_UNROLL_SIZE : N_cplx;
         int B = NB;
-        p_trig_tab = (__m128*)( &d->dinterl_trig[0] );
+        p_trig_tab = &d->dinterl_trig[0];
         while (B)
         {
             // complex multiplication of 4 complex values from/to in_out[]
             // ==  u[0..3] *= (cos_val[0..3] + i * sin_val[0..3]):
             // "out[] = inp[] * vals"
-            UNINTERLEAVE2(VLOAD(u), VLOAD(u+1), inp_re, inp_im);  /* inp_re = all reals; inp_im = all imags */
+            UNINTERLEAVE2(VLOAD(u), VLOAD(u+4), inp_re, inp_im);  /* inp_re = all reals; inp_im = all imags */
             product_re = VMSUB( inp_im, sin_vals, VMUL(inp_re, cos_vals) );
             product_im = VMADD( inp_im, cos_vals, VMUL(inp_re, sin_vals) );
             INTERLEAVE2( product_re, product_im, interl_prod_a, interl_prod_b);
             VSTORE(u, interl_prod_a);
-            VSTORE(u+1, interl_prod_b);
-            u += 2;
+            VSTORE(u+4, interl_prod_b);
+            u += 8;
             // calculate complex phasor for next iteration
             // cos_val = cos_start * d->dcos[PF_SHIFT_LIMITED_SIMD_SZ*i+j] - sin_start * d->dsin[PF_SHIFT_LIMITED_SIMD_SZ*i+j];
             // sin_val = sin_start * d->dcos[PF_SHIFT_LIMITED_SIMD_SZ*i+j] + cos_start * d->dsin[PF_SHIFT_LIMITED_SIMD_SZ*i+j];
             // cos_val[]/sin_val[] .. can't fade towards 0 inside this while loop :-)
             // "vals :=  d[] * starts"
             inp_re = VLOAD(p_trig_tab);
-            inp_im = VLOAD(p_trig_tab+1);
+            inp_im = VLOAD(p_trig_tab+4);
             cos_vals = VMSUB( inp_im, sin_starts, VMUL(inp_re, cos_starts) );
             sin_vals = VMADD( inp_im, cos_starts, VMUL(inp_re, sin_starts) );
-            p_trig_tab += 2;
+            p_trig_tab += 8;
             B -= 4;
         }
         N_cplx -= NB;
@@ -857,7 +884,7 @@ void shift_limited_unroll_C_sse_inp_c(complexf* in_out, int N_cplx, shift_limite
 #else
         // spectrally comparable to shift_match_cc() with PF_SHIFT_LIMITED_UNROLL_SIZE = 64 - but slower!
         // spectrally comparable to shift_match_cc() with PF_SHIFT_LIMITED_UNROLL_SIZE = 128 - fast again
-        product_im = _mm_sqrt_ps(product_re);
+        product_im = VSQRT(product_re);
         cos_starts = cos_vals = VDIV(cos_vals, product_im);
         sin_starts = sin_vals = VDIV(sin_vals, product_im);
 #endif
@@ -868,37 +895,6 @@ void shift_limited_unroll_C_sse_inp_c(complexf* in_out, int N_cplx, shift_limite
 }
 
 
-#else
-
-/*********************************************************************/
-
-shift_limited_unroll_A_sse_data_t shift_limited_unroll_A_sse_init(float relative_freq, float phase_start_rad) {
-    assert(0);
-    shift_limited_unroll_A_sse_data_t r;
-    return r;
-}
-shift_limited_unroll_B_sse_data_t shift_limited_unroll_B_sse_init(float relative_freq, float phase_start_rad) {
-    assert(0);
-    shift_limited_unroll_B_sse_data_t r;
-    return r;
-}
-shift_limited_unroll_C_sse_data_t shift_limited_unroll_C_sse_init(float relative_freq, float phase_start_rad) {
-    assert(0);
-    shift_limited_unroll_C_sse_data_t r;
-    return r;
-}
-
-void shift_limited_unroll_A_sse_inp_c(complexf* in_out, int N_cplx, shift_limited_unroll_A_sse_data_t* d) {
-    assert(0);
-}
-void shift_limited_unroll_B_sse_inp_c(complexf* in_out, int N_cplx, shift_limited_unroll_B_sse_data_t* d) {
-    assert(0);
-}
-void shift_limited_unroll_C_sse_inp_c(complexf* in_out, int N_cplx, shift_limited_unroll_C_sse_data_t* d) {
-    assert(0);
-}
-
-#endif
 
 
 /*********************************************************************/
@@ -948,8 +944,7 @@ void shift_recursive_osc_init(float rate, float starting_phase, shift_recursive_
 }
 
 
-PF_TARGET_CLONES
-void shift_recursive_osc_cc(const complexf *input, complexf* output,
+PF_MIXER_FPU_D16 void shift_recursive_osc_cc(const complexf *input, complexf* output,
     int size, const shift_recursive_osc_conf_t *conf, shift_recursive_osc_t* state_ext)
 {
     float tmp[PF_SHIFT_RECURSIVE_SIMD_SZ];
@@ -982,8 +977,7 @@ void shift_recursive_osc_cc(const complexf *input, complexf* output,
     *state_ext = state;
 }
 
-PF_TARGET_CLONES
-void shift_recursive_osc_inp_c(complexf* in_out,
+PF_MIXER_FPU_D16 void shift_recursive_osc_inp_c(complexf* in_out,
     int size, const shift_recursive_osc_conf_t *conf, shift_recursive_osc_t* state_ext)
 {
     float tmp[PF_SHIFT_RECURSIVE_SIMD_SZ];
@@ -1016,7 +1010,6 @@ void shift_recursive_osc_inp_c(complexf* in_out,
     *state_ext = state;
 }
 
-PF_TARGET_CLONES
 void gen_recursive_osc_c(complexf* output,
     int size, const shift_recursive_osc_conf_t *conf, shift_recursive_osc_t* state_ext)
 {
@@ -1027,11 +1020,24 @@ void gen_recursive_osc_c(complexf* output,
     for(int i=0;i<size/PF_SHIFT_RECURSIVE_SIMD_SZ; i++) //@gen_recursive_osc_c
     {
         // output complex oscillator value
+#ifdef PF_MIXER_NEON_VST2
+        // Clang for 32-bit Arm stores the interleaved values one at a time
+        // (16 single-lane stores and their addresses), 24% slower on a
+        // Cortex-A7 than the scalar code: NEON's interleaving store instead
+        for (int j=0;j<PF_SHIFT_RECURSIVE_SIMD_SZ;j+=4)
+        {
+            float32x4x2_t c;
+            c.val[0] = vld1q_f32(state.u_cos + j);
+            c.val[1] = vld1q_f32(state.v_sin + j);
+            vst2q_f32(&iof(output,PF_SHIFT_RECURSIVE_SIMD_SZ*i+j), c);
+        }
+#else
         for (int j=0;j<PF_SHIFT_RECURSIVE_SIMD_SZ;j++)
         {
             iof(output,PF_SHIFT_RECURSIVE_SIMD_SZ*i+j) = state.u_cos[j];
             qof(output,PF_SHIFT_RECURSIVE_SIMD_SZ*i+j) = state.v_sin[j];
         }
+#endif
         // update complex phasor - like incrementing phase
         for (int j=0;j<PF_SHIFT_RECURSIVE_SIMD_SZ;j++)
             tmp[j] = state.u_cos[j] - k1 * state.v_sin[j];
@@ -1043,8 +1049,6 @@ void gen_recursive_osc_c(complexf* output,
     *state_ext = state;
 }
 
-
-#ifdef HAVE_SSE_INTRINSICS
 
 /*********************************************************************/
 
@@ -1094,24 +1098,23 @@ void shift_recursive_osc_sse_init(float rate, float starting_phase, shift_recurs
 }
 
 
-PF_TARGET_CLONES
-void shift_recursive_osc_sse_inp_c(complexf* in_out,
+PF_MIXER_SSE_NO_CONTRACT void shift_recursive_osc_sse_inp_c(complexf* in_out,
     int N_cplx, const shift_recursive_osc_sse_conf_t *conf, shift_recursive_osc_sse_t* state_ext)
 {
-    const __m128 k1 = LD_PS1( conf->k1 );
-    const __m128 k2 = LD_PS1( conf->k2 );
-    __m128 u_cos = VLOAD( &state_ext->u_cos[0] );
-    __m128 v_sin = VLOAD( &state_ext->v_sin[0] );
-    __m128 inp_re, inp_im;
-    __m128 product_re, product_im;
-    __m128 interl_prod_a, interl_prod_b;
-    __m128 * RESTRICT u = (__m128*)in_out;
+    const v4sf k1 = LD_PS1( conf->k1 );
+    const v4sf k2 = LD_PS1( conf->k2 );
+    v4sf u_cos = VLOAD( &state_ext->u_cos[0] );
+    v4sf v_sin = VLOAD( &state_ext->v_sin[0] );
+    v4sf inp_re, inp_im;
+    v4sf product_re, product_im;
+    v4sf interl_prod_a, interl_prod_b;
+    float * RESTRICT u = (float*)in_out;
 
     while (N_cplx)
     {
         //inp_i[j] = in_out[PF_SHIFT_RECURSIVE_SIMD_SSE_SZ*i+j].i;
         //inp_q[j] = in_out[PF_SHIFT_RECURSIVE_SIMD_SSE_SZ*i+j].q;
-        UNINTERLEAVE2(VLOAD(u), VLOAD(u+1), inp_re, inp_im);  /* inp_re = all reals; inp_im = all imags */
+        UNINTERLEAVE2(VLOAD(u), VLOAD(u+4), inp_re, inp_im);  /* inp_re = all reals; inp_im = all imags */
 
         //we multiply two complex numbers - similar to shift_math_cc
         //iof(in_out,PF_SHIFT_RECURSIVE_SIMD_SSE_SZ*i+j) = state.u_cos[j] * inp_i[j] - state.v_sin[j] * inp_q[j];
@@ -1120,8 +1123,8 @@ void shift_recursive_osc_sse_inp_c(complexf* in_out,
         product_im = VMADD( inp_im, u_cos, VMUL(inp_re, v_sin) );
         INTERLEAVE2( product_re, product_im, interl_prod_a, interl_prod_b);
         VSTORE(u, interl_prod_a);
-        VSTORE(u+1, interl_prod_b);
-        u += 2;
+        VSTORE(u+4, interl_prod_b);
+        u += 8;
 
         // update complex phasor - like incrementing phase
         // tmp[j] = state.u_cos[j] - k1 * state.v_sin[j];
@@ -1137,24 +1140,8 @@ void shift_recursive_osc_sse_inp_c(complexf* in_out,
     VSTORE( &state_ext->v_sin[0], v_sin );
 }
 
-#else
 
-void shift_recursive_osc_sse_update_rate(float rate, shift_recursive_osc_sse_conf_t *conf, shift_recursive_osc_sse_t* state)
-{
-    assert(0);
-}
-
-void shift_recursive_osc_sse_init(float rate, float starting_phase, shift_recursive_osc_sse_conf_t *conf, shift_recursive_osc_sse_t *state)
-{
-    assert(0);
-}
-
-
-void shift_recursive_osc_sse_inp_c(complexf* in_out,
-    int N_cplx, const shift_recursive_osc_sse_conf_t *conf, shift_recursive_osc_sse_t* state_ext)
-{
-    assert(0);
-}
-
+#ifdef PFDSP_DISPATCH
+#define PFDSP_DISPATCH_TABLE_MIXER 1
+#include "pfdsp_dispatch_names.h" /* this copy's table */
 #endif
-

@@ -40,6 +40,7 @@ ctest -R test_pffft_float
 ctest -R test_pffft_double
 ctest -R test_pfconv_lens_symetric
 ctest -R test_pf_conv                  # the kernels of bench_pf_conv_float
+ctest -R test_pfdsp                    # pfdsp's mixers, carriers and CIC against references
 
 # Run specific test executable directly (after build)
 ./test_fft_factors
@@ -50,6 +51,7 @@ ctest -R test_pf_conv                  # the kernels of bench_pf_conv_float
 # Run the FFT benchmark (see benchmarks/README.md)
 ctest -R bench_fft                                      # its smoke tests
 ./benchmarks/bench_fft --sizes 1024,1152 --prec f32     # pffft against the other libraries
+./benchmarks/bench_pfdsp --lib a=PATH/libpfdsp.so          # pfdsp's hot loops in shared libraries
 ./benchmarks/bench_pf_mixer_float
 ./benchmarks/bench_pf_conv_float
 
@@ -155,6 +157,136 @@ is left: `PFFFT_DISABLE_PREFETCH`, which leaves the prefetching code out.
   other code, which the pads do not vary (on the Raspberry Pi 2, more
   instruction-cache refills: `--events l1i_cache_refill`). See
   docs/code-layout.md.
+
+## Runtime SIMD dispatch (x86-64, 32-bit Arm, 64-bit RISC-V, PowerPC)
+
+A build for x86-64, 32-bit Arm, 64-bit RISC-V or big-endian PowerPC without
+`TARGET_C_ARCH` compiles the variants of the table `PFFFT_SIMD_VARIANTS_FILE`
+(default the architecture's: `src/variants/x86_64.cmake`, which says what a
+line holds, `src/variants/armv7.cmake`, `src/variants/rv64.cmake` or
+`src/variants/ppc.cmake`) besides the
+compiler's baseline, and runs the best the CPU has: on x86-64 (SSE1, SSE2)
+x86-64-v3 (`SSE1/x86_64_v3`, `AVX/x86_64_v3`); on 32-bit Arm for Linux,
+Android or FreeBSD, where the compiler targets no NEON (4xScalar), NEON for
+float only (`NEON/armv7_neon`, and `NEON/armv7_neon_vfpv4` on CPUs with
+VFPv4); on 64-bit RISC-V for Linux or Android, where the compiler targets no
+V (4xScalar; not with GCC before 14 or Clang before 16, which compile the RVV
+backend to scalar code), RVV for both precisions (`RVV/rv64_v`, chosen by
+`riscv_hwprobe`'s V 1.0 and `AT_HWCAP`'s V, which says the process may use
+it; neither alone); on big-endian PowerPC (32- and 64-bit) for Linux or
+FreeBSD, where the compiler targets no AltiVec (4xScalar), AltiVec for float
+only (`ALTIVEC/ppc_altivec`, `-maltivec` added to the baseline's flags; it
+needs 16-byte buffers, where 4xScalar works with less in release builds). A variant
+is a line of the table (id; precisions `f32`, `f64` or `f32,f64`;
+requirements as `PF_X86_*`, `PF_ARM_*`, `PF_RV_*` or `PF_PPC_*` bits joined with `|`, which must
+name every feature the flags enable; flags; the bits, their detection and
+what the compiler's flags enable are in `src/cpu_features/<arch>.h`, which
+`src/pf_cpu_features.h` includes for the architecture built) and a one-line source per
+precision, `src/variants/<id>_f32.c`, `<id>_f64.c`. The variants are
+numbered per precision (`PFFFT_F32_VARIANT_k`, `PFFFT_F64_VARIANT_k`): on
+32-bit Arm and PowerPC double has one.
+`src/pffft_dispatch.h` explains the rest; README, "x86-64: runtime SIMD
+dispatch". Builds with `TARGET_C_ARCH` (the benchmark tools' local builds use
+`native`), with `-DPFFFT_SIMD_VARIANTS_FILE=` (empty) or for other
+architectures have one variant and must keep master's kernels at master's
+addresses: check a change to `pffft.c`, `pffft_double.c`,
+`pffft_precision_impl.h` or `pffft_priv_impl.h` with `layout.py diff`
+against master. `pffft_priv_impl.h`
+must keep its line count where `__LINE__` reaches code (the asserts of
+`validate_*`). On 32-bit Arm only builds that dispatch may call
+`getauxval()` (`PF_CPU_FEATURES_ARM_DETECT`): a new import grows the dynamic
+tables of an armhf ELF shared library, which lie in front of its code, and
+moves every function. On 64-bit RISC-V likewise only they detect
+(`PF_CPU_FEATURES_RISCV_DETECT`: `riscv_hwprobe` by `ecall`, and
+`getauxval()`), and on PowerPC (`PF_CPU_FEATURES_PPC_DETECT`:
+`getauxval()`), so that every other build keeps its code.
+
+PFDSP dispatches its mixers and carrier generators the same way, by the C++
+settings (`TARGET_CXX_ARCH`, `TARGET_CXX_EXTRA`, `CMAKE_CXX_FLAGS`): variants
+`x86-64` (`pf_mixer.cpp`, `pf_carrier.cpp` themselves) and `x86-64-v3`
+(`src/pfdsp_variant_x86v3_*.cpp`, which include them; the flags and the
+requirements of the table's line x86_64_v3, `PFDSP_REQUIRES_X86V3`; the
+table's other lines are left out); on 32-bit Arm `scalar` and `NEON`
+(`src/pfdsp_variant_armv7neon_*.cpp`, the line armv7_neon,
+`PFDSP_REQUIRES_ARMV7NEON`), each with names of
+its own (`src/pfdsp_dispatch_names.h`) and a table; the public functions and
+the choice are in `src/pfdsp_dispatch*.{h,cpp}`. `pf_cic.cpp` has one copy.
+A function added to `pf_mixer.cpp` or `pf_carrier.cpp` goes into the
+X-macro list of `pfdsp_dispatch_mixer.h` or `pfdsp_dispatch_carrier.h` and
+into `pfdsp_dispatch_names.h`. In builds without dispatch the
+`#ifdef PFDSP_DISPATCH` lines of `pf_mixer.cpp` and `pf_carrier.cpp` are
+preprocessed away, so those files compile as before the dispatch existed;
+the X-macro lists still build the one variant's table
+(`pfdsp_dispatch_mixer.cpp`, `pfdsp_dispatch_carrier.cpp`).
+
+- **Measuring a dispatch build:** give its label `-DTARGET_C_ARCH=none` (the
+  local target pins `native`) and force a variant with `--tune X=variant=K`
+  (`bench_fft` refuses a variant the library cannot run); the `simd` column
+  of the CSVs says what each setup ran. The ubuntu-26.04 runners' gcc targets
+  AVX2 by default: give every label `-march=x86-64 -mtune=generic` there.
+- **Measuring pfdsp:** `compare.py --bench mixers` (benchmarks/README.md,
+  "bench_pfdsp"). The local target pins `TARGET_CXX_ARCH` too, so a dispatch
+  or default build needs `A=-DTARGET_CXX_ARCH=none` (likewise B); with MSVC
+  `TARGET_CXX_ARCH` goes to `/arch:` unchanged, so x86-64-v3 is `AVX2` there,
+  not `x86-64-v3`. A pfdsp variant cannot be forced: `simd` says which one
+  ran. Cost: the dispatch build against master at x86-64-v3; gain: against
+  master's default build. On the ubuntu-26.04 runners spell out
+  `-DCMAKE_CXX_FLAGS=-march=x86-64 -mtune=generic` too.
+- **32-bit Arm:** the Raspberry Pi 2 (`ssh raspi`, Raspbian: gcc 14
+  defaults to ARMv6 with VFP, clang 19 to ARMv7-A with VFPv3; both
+  installed). Cost: the dispatch build against master with
+  `-DCMAKE_C_FLAGS='-march=armv7-a -mfpu=neon'` (`CMAKE_CXX_FLAGS` too for
+  pfdsp); gain: against master's default build; `--prec f32` (double has
+  one variant). Labels need `-DTARGET_C_ARCH=none -DTARGET_C_EXTRA=none
+  -DTARGET_CXX_ARCH=none`; clang `-DCMAKE_C_COMPILER=clang
+  -DCMAKE_CXX_COMPILER=clang++`.
+- **64-bit RISC-V:** no CPU with V at hand, so no timing; QEMU checks the
+  choice and the tests per VLEN (CI's riscv64 jobs, and
+  `qemu-riscv64 -cpu rv64,v=true,vlen=128,vext_spec=v1.0`; `rv64,v=false`
+  for the baseline). A variant's bits: master with
+  `-DTARGET_C_ARCH=rv64gcv` against the dispatch build forced to it
+  (`bench_fft --accuracy --bits-only --tune B=variant=2` under qemu;
+  `accuracy.py` has no qemu target).
+- **PowerPC:** no PowerPC at hand, so no timing; QEMU checks the choice and
+  the tests (CI's PowerPC job; `qemu-ppc -cpu G3` for the baseline, `7400`
+  for AltiVec). Debian's cross compilers: its ppc64 gcc targets POWER4
+  without AltiVec, while Ubuntu's targets POWER7 (no dispatch) and its C
+  library faults on older CPUs. qemu's `970` and `power5+` clear 32 bytes
+  with `dcbz`, where glibc's `memset` expects 128: tests fail there on
+  master too, so run 64-bit tests on `power7` (the variant's code has no
+  VSX). A variant's bits: master with `-DCMAKE_C_FLAGS=-maltivec` against
+  the dispatch build forced to it (`bench_fft --accuracy --bits-only --tune
+  B=variant=2 --prec f32` under qemu). `TARGET_C_ARCH` gives `-mcpu` there
+  (GCC and Clang for PowerPC have no `-march`).
+- **The tests** run once per variant (`--variant=K`, skipped where the CPU cannot
+  run it; tests of both precisions run a precision's default where it has
+  fewer variants; `test_simd_variants --expect-count-f32=N
+  --expect-count-f64=N`); `test_pffft_align16` checks buffers aligned to 16 bytes, and
+  `check_avx_moves_<id>` that a variant's double precision has no aligned
+  32-byte moves.
+  `test_pfdsp` runs every pfdsp variant the CPU can run in one process
+  (through `pfdsp_variant_table(k)`): the mixers against
+  double-precision references, the carrier generators bit for bit; CIC runs
+  once, against a double-precision reference. `--expect-count=N
+  --expect-default=NAME` fail it unless the library has N variants and this
+  CPU gets NAME (CI checks the choice so). CI's armhf job runs under
+  qemu-arm with `cortex-a7` (NEON, VFPv4), `cortex-a9` (NEON) and
+  `cortex-a9,neon=off,vfp-d32=off` (no NEON; qemu refuses `neon=off` alone),
+  the riscv64 jobs with `rv64,v=false` and with V at VLEN 128, 256 and 1024
+  (qemu's plain `rv64` has no V), the PowerPC job with `G3` (no AltiVec),
+  `7400` and `e600` (32-bit), and `power5+` (no AltiVec), `970` and `power7`
+  (64-bit; tests on `power7` only), and a `TARGET_C_ARCH=7400` build's tests
+  on `7400`.
+- **No weak or COMDAT symbols in pfdsp's variant objects** (x86-64-v3, NEON;
+  `check_pfdsp_variant_comdat`): an inline function of C++ or of a header
+  that the compiler leaves out of line is such a symbol; compiled with AVX2
+  (NEON) in the variant, the linker may keep that copy for the baseline's
+  callers too, which then fault on a CPU without it. The check reads the static
+  library's symbols (nm, objdump) and is registered only in static,
+  optimised dispatch builds without LTO or ASan, so a Debug build has none.
+- **Code shared by the copies:** `pffft_common.c` calls only hidden functions
+  (on ELF a call to an exported one adds a PLT entry, which moves all the
+  code), and between copies only pointers and scalars pass.
 
 ## Benchmarking on GitHub's runners
 
@@ -293,7 +425,8 @@ int input_len;
 - No space before parentheses in function calls: `func(arg)`
 - Spaces around operators: `a = b + c`
 - Pointer declarations: `float *ptr` or `float* ptr` (be consistent per file)
-- Alignment: 16-byte alignment for SIMD buffers (use `pffft_aligned_malloc()`)
+- Alignment: 16 bytes for float buffers, 32 for double buffers on x86 (the headers'
+  contract; use `pffft_aligned_malloc()`, which aligns to 64)
 
 ### Memory Management
 
@@ -347,7 +480,7 @@ void pffft_transform(...);
 - Use `V4SF`, `V2DF` or similar vector types from SIMD headers
 - Never write intrinsics directly in main code - use macros
 - SIMD size is retrieved via `pffft_simd_size()` (returns 4 or 1)
-- Always align buffers to SIMD vector size requirements (16 bytes typically)
+- Always align buffers to the SIMD vector size: 16 bytes for float, 32 for double on x86
 
 ### Constants and Magic Numbers
 

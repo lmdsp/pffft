@@ -58,84 +58,32 @@
   - 2011/10/02, version 1: This is the very first release of this file.
 */
 
-#include "pffft.h"
+/* the copy f32 of pffft (pffft_precision_impl.h) */
 
-/* detect compiler flavour */
-#if defined(_MSC_VER)
-#  define COMPILER_MSVC
-#elif defined(__GNUC__)
-#  define COMPILER_GCC
-#endif
-
-#include <stdlib.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <math.h>
-#include <assert.h>
-
-#if defined(COMPILER_GCC)
-#  define ALWAYS_INLINE(return_type) inline return_type __attribute__ ((always_inline))
-#  define NEVER_INLINE(return_type) return_type __attribute__ ((noinline))
-#  define RESTRICT __restrict
-#  define VLA_ARRAY_ON_STACK(type__, varname__, size__) type__ varname__[size__];
-#elif defined(COMPILER_MSVC)
-#  define ALWAYS_INLINE(return_type) __forceinline return_type
-#  define NEVER_INLINE(return_type) __declspec(noinline) return_type
-#  define RESTRICT __restrict
-/* _alloca aligns to 16 bytes only: AVX vectors (32 bytes) need more, and clang-cl
-   loads them with instructions that fault where they are not aligned */
-#  define VLA_ARRAY_ON_STACK(type__, varname__, size__) type__ *varname__ = \
-     (type__*)(((uintptr_t)_alloca((size__) * sizeof(type__) + 64) + 63) & ~(uintptr_t)63)
-#endif
-
-
-#ifdef COMPILER_MSVC
-#pragma warning( disable : 4244 4305 4204 4456 )
-#endif
-
-/* 
-   vector support macros: the rest of the code is independant of
-   SSE/Altivec/NEON -- adding support for other platforms with 4-element
-   vectors should be limited to these macros 
-*/
-#include "simd/pf_float.h"
-
-/* have code comparable with this definition */
+/* the prefix of this copy's functions (in a build that dispatches at run
+   time, pffft_precision_impl.h adds the variant's id), and its names that
+   do not take it */
+#define PFFFT_NAME_STEM            pffft_
 #define SETUP_STRUCT               PFFFT_Setup
-#define FUNC_NEW_SETUP             pffft_new_setup
-#define FUNC_DESTROY               pffft_destroy_setup
-#define FUNC_NEW_SETUP_TUNED       pffft_new_setup_tuned
-#define FUNC_DEFAULT_TUNING        pffft_default_tuning
-#define FUNC_TRANSFORM_UNORDRD     pffft_transform
-#define FUNC_TRANSFORM_ORDERED     pffft_transform_ordered
-#define FUNC_ZREORDER              pffft_zreorder
-#define FUNC_ZCONVOLVE_ACCUMULATE  pffft_zconvolve_accumulate
-#define FUNC_ZCONVOLVE              pffft_zconvolve
-#define FUNC_ZCONVERT_ZP            pffft_zconvert_zp
-#define FUNC_ZCONVOLVE_ZP           pffft_zconvolve_zp
-#define FUNC_ZCONVOLVE_SCALE       pffft_zconvolve_scale
-
+#define PFFFT_VARIANT_TABLE_T      pffft_variant_t
 #define FUNC_ALIGNED_MALLOC        pffft_aligned_malloc
 #define FUNC_ALIGNED_FREE          pffft_aligned_free
-#define FUNC_SIMD_SIZE             pffft_simd_size
-#define FUNC_MIN_FFT_SIZE          pffft_min_fft_size
-#define FUNC_IS_VALID_SIZE         pffft_is_valid_size
-#define FUNC_NEAREST_SIZE          pffft_nearest_transform_size
-#define FUNC_SIMD_ARCH             pffft_simd_arch
-#define FUNC_VALIDATE_SIMD_A       validate_pffft_simd
-#define FUNC_VALIDATE_SIMD_EX      validate_pffft_simd_ex
+#ifndef PFFFT_DISPATCH
+/* the public pffft_new_setup_tuned() is pffft_common.c's: it checks the SIMD
+   variant that the tuning asks for, then calls this */
+#  define FUNC_NEW_SETUP_TUNED     pffft_priv_new_setup_tuned
+#endif
 
-#define FUNC_CPLX_FINALIZE         pffft_cplx_finalize
-#define FUNC_CPLX_PREPROCESS       pffft_cplx_preprocess
-#define FUNC_REAL_PREPROCESS_4X4   pffft_real_preprocess_4x4
-#define FUNC_REAL_PREPROCESS       pffft_real_preprocess
-#define FUNC_REAL_FINALIZE_4X4     pffft_real_finalize_4x4
-#define FUNC_REAL_FINALIZE         pffft_real_finalize
-#define FUNC_TRANSFORM_INTERNAL    pffft_transform_internal
+#include "pffft_precision_impl.h"
 
-
-
-#include "pffft_priv_impl.h"
+#ifndef PFFFT_DISPATCH
+/* for pffft_common.c: two of the functions above under hidden names (aliases:
+   no code). In an ELF shared library its calls to the exported names would
+   go through the PLT, whose new entries would move all the code. */
+#if defined(__ELF__) && (defined(__GNUC__) || defined(__clang__))
+const char *pffft_priv_simd_arch(void) __attribute__((alias("pffft_simd_arch"), visibility("hidden")));
+int pffft_priv_validate_simd_ex(FILE *DbgOut) __attribute__((alias("validate_pffft_simd_ex"), visibility("hidden")));
+#endif
 
 
 
@@ -143,3 +91,5 @@
 void pffft_zconvolve_no_accu(const PFFFT_Setup *setup, const float *dft_a, const float *dft_b, float *dft_ab, float scaling) {
   pffft_zconvolve_scale(setup, dft_a, dft_b, dft_ab, scaling);
 }
+
+#endif /* !PFFFT_DISPATCH */
